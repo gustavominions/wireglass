@@ -66,6 +66,9 @@ public:
 
 private:
     void worker_loop(void* handle, uint32_t link_type, LiveCaptureOptions options);
+#ifdef _WIN32
+    void raw_socket_worker_loop(uintptr_t raw_sock, LiveCaptureOptions options);
+#endif
 
     std::atomic<bool> running_{false};
     std::atomic<bool> paused_{false};

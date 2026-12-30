@@ -55,9 +55,10 @@ endif()
 if(WIREGLASS_BUILD_UI AND WIN32)
     add_executable(wireglass WIN32
         app/main.cpp
+        app/wireglass.rc
         ui/main_window_win32.cpp
     )
-    target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings comctl32 comdlg32 gdi32 user32)
+    target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings comctl32 comdlg32 gdi32 user32 dwmapi uxtheme)
 elseif(WIREGLASS_BUILD_UI)
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)

@@ -12,6 +12,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
 #else
@@ -240,13 +241,17 @@ std::vector<NetworkInterface> LiveCapture::enumerate_interfaces(std::string& out
             }
             iface.is_loopback = (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK);
             iface.is_up = (a->OperStatus == IfOperStatusUp);
-            iface.capture_supported = false;
+            bool has_ipv4 = false;
             for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
                 std::string addr = sockaddr_to_string(ua->Address.lpSockaddr);
                 if (!addr.empty()) {
+                    if (ua->Address.lpSockaddr && ua->Address.lpSockaddr->sa_family == AF_INET) {
+                        has_ipv4 = true;
+                    }
                     iface.addresses.push_back(std::move(addr));
                 }
             }
+            iface.capture_supported = has_ipv4;
             result.push_back(std::move(iface));
         }
     }
@@ -325,8 +330,94 @@ bool LiveCapture::start(const LiveCaptureOptions& options, std::string& out_erro
 
     const auto& api = get_pcap_api();
     if (!api.loaded) {
+#ifdef _WIN32
+        static const bool wsa_ok = []() {
+            WSADATA wsa{};
+            return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+        }();
+        (void)wsa_ok;
+
+        std::string bind_ip;
+        std::string enum_err;
+        const auto ifaces = enumerate_interfaces(enum_err);
+        for (const auto& iface : ifaces) {
+            if (iface.name == options.interface_name || iface.description == options.interface_name) {
+                for (const auto& addr : iface.addresses) {
+                    if (addr.find(':') == std::string::npos) {
+                        bind_ip = addr;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (bind_ip.empty()) {
+            struct in_addr probe{};
+            if (inet_pton(AF_INET, options.interface_name.c_str(), &probe) == 1) {
+                bind_ip = options.interface_name;
+            }
+        }
+        if (bind_ip.empty()) {
+            out_error = "selected interface has no IPv4 address for built-in Windows capture (install Npcap for L2 capture)";
+            return false;
+        }
+
+        SOCKET s = socket(AF_INET, SOCK_RAW, IPPROTO_IP);
+        if (s == INVALID_SOCKET) {
+            const int werr = WSAGetLastError();
+            if (werr == WSAEACCES) {
+                out_error = "built-in Windows live capture requires Administrator privileges (or install Npcap)";
+            } else {
+                out_error = "failed to create raw capture socket (WSA error " + std::to_string(werr) + ")";
+            }
+            return false;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, bind_ip.c_str(), &addr.sin_addr);
+        if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            const int werr = WSAGetLastError();
+            closesocket(s);
+            out_error = "failed to bind capture socket to " + bind_ip + " (WSA error " + std::to_string(werr) + ")";
+            return false;
+        }
+
+        DWORD opt_val = RCVALL_ON;
+        DWORD bytes_ret = 0;
+        if (WSAIoctl(s, SIO_RCVALL, &opt_val, sizeof(opt_val), nullptr, 0, &bytes_ret, nullptr, nullptr) != 0) {
+            const int werr = WSAGetLastError();
+            closesocket(s);
+            if (werr == WSAEACCES) {
+                out_error = "built-in Windows live capture requires Administrator privileges (or install Npcap)";
+            } else {
+                out_error = "SIO_RCVALL failed on " + bind_ip + " (WSA error " + std::to_string(werr) + "; try an active non-loopback IPv4 adapter or install Npcap)";
+            }
+            return false;
+        }
+
+        const DWORD rcv_timeout = 100;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_timeout), sizeof(rcv_timeout));
+
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            queue_.clear();
+            max_queue_packets_ = options.max_queue_packets > 0 ? options.max_queue_packets : 4096;
+        }
+        received_.store(0);
+        dropped_queue_.store(0);
+        dropped_kernel_.store(0);
+        bytes_captured_.store(0);
+        paused_.store(false);
+        stop_requested_.store(false);
+        running_.store(true);
+        worker_ = std::thread(&LiveCapture::raw_socket_worker_loop, this, static_cast<uintptr_t>(s), options);
+        return true;
+#else
         out_error = api.detail;
         return false;
+#endif
     }
 
     char errbuf[256] = {};
@@ -522,5 +613,87 @@ void LiveCapture::worker_loop(void* handle, uint32_t link_type, LiveCaptureOptio
     api.close(handle);
     running_.store(false);
 }
+
+#ifdef _WIN32
+void LiveCapture::raw_socket_worker_loop(uintptr_t raw_sock, LiveCaptureOptions options) {
+    const SOCKET s = static_cast<SOCKET>(raw_sock);
+    uint64_t next_id = 1;
+    const auto started_at = std::chrono::steady_clock::now();
+    std::vector<uint8_t> buf(std::max<uint32_t>(options.snap_length, 65535));
+    std::vector<packet::Packet> file_batch;
+    uint64_t batch_bytes = 0;
+    uint32_t file_seq = 0;
+
+    auto flush_file = [&]() {
+        if (options.output_pcapng_path.empty() || file_batch.empty()) return;
+        std::filesystem::path target = options.output_pcapng_path;
+        if (options.max_file_bytes > 0) {
+            char suffix[16];
+            std::snprintf(suffix, sizeof(suffix), ".%03u", ++file_seq);
+            target = target.parent_path() / (target.stem().string() + suffix + target.extension().string());
+        }
+        capture::write_pcapng_file(target, file_batch);
+        file_batch.clear();
+        batch_bytes = 0;
+    };
+
+    while (!stop_requested_.load()) {
+        if (options.max_duration_seconds > 0) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - started_at).count();
+            if (elapsed >= static_cast<long long>(options.max_duration_seconds)) break;
+        }
+
+        const int got = recv(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+        if (got <= 0) {
+            continue;
+        }
+        if (paused_.load()) {
+            continue;
+        }
+
+        const uint32_t cap_len = std::min<uint32_t>(static_cast<uint32_t>(got), options.snap_length);
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+        packet::Packet pkt;
+        pkt.id = next_id++;
+        pkt.timestamp.seconds = now_ns / 1000000000ll;
+        pkt.timestamp.nanoseconds = static_cast<uint32_t>(now_ns % 1000000000ll);
+        pkt.interface_id = 0;
+        pkt.link_type = packet::LinkType::raw_ip;
+        pkt.captured_length = cap_len;
+        pkt.original_length = static_cast<uint32_t>(got);
+        pkt.truncated = cap_len < static_cast<uint32_t>(got);
+        pkt.raw_bytes = std::make_shared<std::vector<uint8_t>>(buf.begin(), buf.begin() + cap_len);
+
+        packet::dissect_packet(pkt);
+
+        received_.fetch_add(1);
+        bytes_captured_.fetch_add(cap_len);
+
+        if (!options.output_pcapng_path.empty()) {
+            file_batch.push_back(pkt);
+            batch_bytes += cap_len + 32;
+            if (options.max_file_bytes > 0 && batch_bytes >= options.max_file_bytes) {
+                flush_file();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            if (queue_.size() >= max_queue_packets_) {
+                dropped_queue_.fetch_add(1);
+            } else {
+                queue_.push_back(std::move(pkt));
+            }
+        }
+    }
+
+    flush_file();
+    closesocket(s);
+    running_.store(false);
+}
+#endif
 
 }
