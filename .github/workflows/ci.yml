@@ -9,14 +9,16 @@ jobs:
   check-repo-policy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: checkout
+        run: git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" .
       - name: reject markdown and readme files
         run: cmake -DREPO_ROOT=. -P cmake/check_no_markdown.cmake
 
   build-linux-sanitizers:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: checkout
+        run: git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" .
       - name: install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev zlib1g-dev libsqlite3-dev libpcap-dev
       - name: configure
@@ -29,7 +31,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: checkout
+        shell: bash
+        run: git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" .
       - name: configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DWIREGLASS_BUILD_UI=ON -DWIREGLASS_BUILD_TESTS=ON
       - name: build
