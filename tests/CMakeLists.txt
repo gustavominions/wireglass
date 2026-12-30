@@ -38,6 +38,12 @@ target_link_libraries(test_intruder_scanner_ws PRIVATE wireglass_core wireglass_
 target_include_directories(test_intruder_scanner_ws PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME intruder_scanner_ws COMMAND test_intruder_scanner_ws)
 
+add_executable(test_fixtures unit/test_fixtures.cpp)
+target_link_libraries(test_fixtures PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_fixtures PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_fixtures PRIVATE WIREGLASS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME fixtures COMMAND test_fixtures)
+
 add_test(
     NAME repo_no_markdown
     COMMAND ${CMAKE_COMMAND} -DREPO_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_SOURCE_DIR}/cmake/check_no_markdown.cmake
