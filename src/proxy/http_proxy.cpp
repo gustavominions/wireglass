@@ -256,6 +256,61 @@ void relay_tunnel(NativeSocket a, NativeSocket b, std::atomic<bool>& stop_flag) 
     }
 }
 
+void relay_websocket(
+    NativeSocket client,
+    NativeSocket upstream,
+    uint64_t conn_id,
+    http::WsHistory& history,
+    std::atomic<bool>& stop_flag) {
+    uint8_t buf[8192];
+    std::vector<uint8_t> c2s_acc;
+    std::vector<uint8_t> s2c_acc;
+    auto drain_frames = [&](std::vector<uint8_t>& acc, bool from_client) {
+        while (!acc.empty()) {
+            http::WsFrame frame;
+            size_t consumed = 0;
+            if (!http::parse_ws_frame(acc, frame, consumed)) {
+                break;
+            }
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            history.record({0, conn_id, from_client, frame.opcode, std::move(frame.payload), now_ms});
+            acc.erase(acc.begin(), acc.begin() + static_cast<std::ptrdiff_t>(consumed));
+        }
+    };
+
+    while (!stop_flag.load()) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(client, &fds);
+        FD_SET(upstream, &fds);
+        struct timeval tv{0, 200000};
+#ifdef _WIN32
+        const int nfds = 0;
+#else
+        const int nfds = std::max(client, upstream) + 1;
+#endif
+        const int ready = select(nfds, &fds, nullptr, nullptr, &tv);
+        if (ready < 0) break;
+        if (ready == 0) continue;
+
+        if (FD_ISSET(client, &fds)) {
+            const auto n = recv(client, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+            if (n <= 0) break;
+            if (!send_all(upstream, std::span<const uint8_t>(buf, static_cast<size_t>(n)))) break;
+            c2s_acc.insert(c2s_acc.end(), buf, buf + n);
+            drain_frames(c2s_acc, true);
+        }
+        if (FD_ISSET(upstream, &fds)) {
+            const auto n = recv(upstream, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+            if (n <= 0) break;
+            if (!send_all(client, std::span<const uint8_t>(buf, static_cast<size_t>(n)))) break;
+            s2c_acc.insert(s2c_acc.end(), buf, buf + n);
+            drain_frames(s2c_acc, false);
+        }
+    }
+}
+
 }
 
 struct HttpProxy::InterceptSlot {
@@ -483,6 +538,14 @@ std::vector<http::HttpExchange> HttpProxy::history() const {
 void HttpProxy::clear_history() {
     std::lock_guard<std::mutex> lock(history_mutex_);
     history_.clear();
+}
+
+std::vector<http::WsMessageRecord> HttpProxy::ws_history() const {
+    return ws_history_.snapshot();
+}
+
+void HttpProxy::clear_ws_history() {
+    ws_history_.clear();
 }
 
 void HttpProxy::accept_loop() {
@@ -810,19 +873,25 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
         return;
     }
 
+    const bool is_ws_upgrade =
+        exchange.request.first_header("Upgrade").has_value() &&
+        http::iequals(*exchange.request.first_header("Upgrade"), "websocket");
+
     http::HttpRequest fwd = exchange.request;
     if (use_upstream_proxy && !config_.upstream_proxy_auth.empty()) {
         fwd.headers.push_back({"Proxy-Authorization", config_.upstream_proxy_auth});
     }
-    bool has_conn_close = false;
-    for (auto& h : fwd.headers) {
-        if (http::iequals(h.name, "Connection")) {
-            h.value = "close";
-            has_conn_close = true;
+    if (!is_ws_upgrade) {
+        bool has_conn_close = false;
+        for (auto& h : fwd.headers) {
+            if (http::iequals(h.name, "Connection")) {
+                h.value = "close";
+                has_conn_close = true;
+            }
         }
-    }
-    if (!has_conn_close) {
-        fwd.headers.push_back({"Connection", "close"});
+        if (!has_conn_close) {
+            fwd.headers.push_back({"Connection", "close"});
+        }
     }
 
     const auto wire_req = http::serialize_http_request(fwd, !use_upstream_proxy);
@@ -835,12 +904,27 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
     }
 
     std::vector<uint8_t> raw_resp;
-    if (!read_http_message(upstream, raw_resp, config_.max_body_bytes, true)) {
+    if (!read_http_message(upstream, raw_resp, config_.max_body_bytes, !is_ws_upgrade)) {
         exchange.error = "failed to read response from upstream";
         close_socket(upstream);
         record_exchange(std::move(exchange));
         close_socket(client);
         return;
+    }
+
+    if (is_ws_upgrade) {
+        std::string resp_err;
+        if (http::parse_http_response(raw_resp, exchange.response, resp_err) &&
+            exchange.response.status_code == 101) {
+            exchange.has_response = true;
+            send_all(client, raw_resp);
+            record_exchange(std::move(exchange));
+            const uint64_t conn_id = next_ws_conn_id_.fetch_add(1);
+            relay_websocket(client, upstream, conn_id, ws_history_, stop_requested_);
+            close_socket(upstream);
+            close_socket(client);
+            return;
+        }
     }
     close_socket(upstream);
 

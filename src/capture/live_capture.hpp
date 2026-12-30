@@ -29,6 +29,9 @@ struct LiveCaptureOptions {
     bool promiscuous = false;
     std::string bpf_filter;
     size_t max_queue_packets = 4096;
+    std::filesystem::path output_pcapng_path;
+    uint64_t max_file_bytes = 0;
+    uint32_t max_duration_seconds = 0;
 };
 
 struct LiveCaptureStats {
@@ -51,6 +54,9 @@ public:
     static bool validate_bpf_filter(const std::string& filter, std::string& out_error);
 
     bool start(const LiveCaptureOptions& options, std::string& out_error);
+    void pause() noexcept;
+    void resume() noexcept;
+    bool paused() const noexcept;
     void stop();
     bool running() const noexcept;
 
@@ -59,9 +65,10 @@ public:
     std::string last_error() const;
 
 private:
-    void worker_loop(void* handle, uint32_t link_type);
+    void worker_loop(void* handle, uint32_t link_type, LiveCaptureOptions options);
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> paused_{false};
     std::atomic<bool> stop_requested_{false};
     std::thread worker_;
     mutable std::mutex queue_mutex_;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "http/http_message.hpp"
+#include "http/websocket.hpp"
 #include "proxy/scope.hpp"
 #include "tls/tls_context.hpp"
 
@@ -71,6 +72,9 @@ public:
     std::vector<http::HttpExchange> history() const;
     void clear_history();
 
+    std::vector<http::WsMessageRecord> ws_history() const;
+    void clear_ws_history();
+
 private:
     struct InterceptSlot;
 
@@ -100,6 +104,9 @@ private:
     mutable std::mutex history_mutex_;
     std::deque<http::HttpExchange> history_;
     std::atomic<uint64_t> next_exchange_id_{1};
+
+    http::WsHistory ws_history_;
+    std::atomic<uint64_t> next_ws_conn_id_{1};
 
     mutable std::mutex intercept_mutex_;
     std::vector<std::shared_ptr<InterceptSlot>> pending_intercepts_;

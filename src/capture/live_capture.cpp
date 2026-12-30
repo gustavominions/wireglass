@@ -1,7 +1,9 @@
 #include "capture/live_capture.hpp"
 
+#include "capture/pcap_file.hpp"
 #include "packet/dissector.hpp"
 
+#include <chrono>
 #include <cstring>
 
 #ifdef _WIN32
@@ -366,11 +368,24 @@ bool LiveCapture::start(const LiveCaptureOptions& options, std::string& out_erro
     dropped_queue_.store(0);
     dropped_kernel_.store(0);
     bytes_captured_.store(0);
+    paused_.store(false);
     stop_requested_.store(false);
     running_.store(true);
 
-    worker_ = std::thread(&LiveCapture::worker_loop, this, handle, dlt);
+    worker_ = std::thread(&LiveCapture::worker_loop, this, handle, dlt, options);
     return true;
+}
+
+void LiveCapture::pause() noexcept {
+    paused_.store(true);
+}
+
+void LiveCapture::resume() noexcept {
+    paused_.store(false);
+}
+
+bool LiveCapture::paused() const noexcept {
+    return paused_.load();
 }
 
 void LiveCapture::stop() {
@@ -410,11 +425,37 @@ std::string LiveCapture::last_error() const {
     return last_error_;
 }
 
-void LiveCapture::worker_loop(void* handle, uint32_t link_type) {
+void LiveCapture::worker_loop(void* handle, uint32_t link_type, LiveCaptureOptions options) {
     const auto& api = get_pcap_api();
     uint64_t next_id = 1;
+    const auto started_at = std::chrono::steady_clock::now();
+    std::vector<packet::Packet> file_batch;
+    uint64_t batch_bytes = 0;
+    uint32_t file_seq = 0;
+
+    auto flush_file = [&]() {
+        if (options.output_pcapng_path.empty() || file_batch.empty()) {
+            return;
+        }
+        std::filesystem::path target = options.output_pcapng_path;
+        if (options.max_file_bytes > 0) {
+            char suffix[16];
+            std::snprintf(suffix, sizeof(suffix), ".%03u", ++file_seq);
+            target = target.parent_path() / (target.stem().string() + suffix + target.extension().string());
+        }
+        capture::write_pcapng_file(target, file_batch);
+        file_batch.clear();
+        batch_bytes = 0;
+    };
 
     while (!stop_requested_.load()) {
+        if (options.max_duration_seconds > 0) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - started_at).count();
+            if (elapsed >= static_cast<long long>(options.max_duration_seconds)) {
+                break;
+            }
+        }
         PcapPkthdr* hdr = nullptr;
         const uint8_t* raw = nullptr;
         const int rc = api.next_ex(handle, &hdr, &raw);
@@ -426,7 +467,7 @@ void LiveCapture::worker_loop(void* handle, uint32_t link_type) {
             last_error_ = api.geterr ? api.geterr(handle) : "capture read error";
             break;
         }
-        if (!hdr || !raw) {
+        if (!hdr || !raw || paused_.load()) {
             continue;
         }
 
@@ -451,6 +492,14 @@ void LiveCapture::worker_loop(void* handle, uint32_t link_type) {
         received_.fetch_add(1);
         bytes_captured_.fetch_add(hdr->caplen);
 
+        if (!options.output_pcapng_path.empty()) {
+            file_batch.push_back(pkt);
+            batch_bytes += hdr->caplen + 32;
+            if (options.max_file_bytes > 0 && batch_bytes >= options.max_file_bytes) {
+                flush_file();
+            }
+        }
+
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (queue_.size() >= max_queue_packets_) {
@@ -460,6 +509,8 @@ void LiveCapture::worker_loop(void* handle, uint32_t link_type) {
             }
         }
     }
+
+    flush_file();
 
     if (api.stats) {
         PcapStat st{};

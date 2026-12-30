@@ -1,6 +1,8 @@
 #include "test_harness.hpp"
 
+#include "http/http2.hpp"
 #include "tls/tls_context.hpp"
+#include "tls/tls_decryptor.hpp"
 #include "tools/tools.hpp"
 
 #include <filesystem>
@@ -41,6 +43,64 @@ int main() {
         std::error_code ec;
         std::filesystem::remove(cert_p, ec);
         std::filesystem::remove(key_p, ec);
+
+        std::vector<uint8_t> secret(32, 0x42);
+        tls::Tls13TrafficKeys keys;
+        WG_EXPECT(tls::derive_tls13_traffic_keys(tls::Tls13CipherSuite::aes_128_gcm_sha256, secret, keys, err));
+        const std::string plain_msg = "GET /secret HTTP/1.1\r\nHost: tls.local\r\n\r\n";
+        std::vector<uint8_t> record;
+        WG_EXPECT(tls::encrypt_tls13_record(
+            tls::Tls13CipherSuite::aes_128_gcm_sha256,
+            keys,
+            7,
+            23,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plain_msg.data()), plain_msg.size()),
+            record,
+            err));
+        std::vector<uint8_t> decrypted;
+        uint8_t inner_ct = 0;
+        WG_EXPECT(tls::decrypt_tls13_record(
+            tls::Tls13CipherSuite::aes_128_gcm_sha256,
+            keys,
+            7,
+            record,
+            decrypted,
+            inner_ct,
+            err));
+        WG_EXPECT(inner_ct == 23);
+        WG_EXPECT(std::string(decrypted.begin(), decrypted.end()) == plain_msg);
+
+        // wrong sequence number must fail AEAD authentication
+        WG_EXPECT(!tls::decrypt_tls13_record(
+            tls::Tls13CipherSuite::aes_128_gcm_sha256,
+            keys,
+            8,
+            record,
+            decrypted,
+            inner_ct,
+            err));
+    }
+
+    {
+        const std::vector<http::HttpHeader> hdrs = {
+            {":method", "GET"},
+            {":path", "/"},
+            {":scheme", "https"},
+            {"x-custom", "wireglass"}};
+        const auto hpack = http::hpack_encode_headers(hdrs);
+        std::vector<http::HttpHeader> decoded_hdrs;
+        std::string herr;
+        WG_EXPECT(http::hpack_decode_headers(hpack, decoded_hdrs, herr));
+        WG_EXPECT(decoded_hdrs.size() == 4);
+        WG_EXPECT(decoded_hdrs[0].name == ":method" && decoded_hdrs[0].value == "GET");
+        WG_EXPECT(decoded_hdrs[3].name == "x-custom" && decoded_hdrs[3].value == "wireglass");
+
+        http::H2Frame frame{1, 0x04, 1, hpack};
+        const auto wire = http::encode_h2_frame(frame);
+        http::H2Frame parsed;
+        size_t consumed = 0;
+        WG_EXPECT(http::parse_h2_frame(wire, parsed, consumed));
+        WG_EXPECT(consumed == wire.size() && parsed.stream_id == 1 && parsed.payload == hpack);
     }
 
 #ifdef WIREGLASS_HAS_ZLIB
