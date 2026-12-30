@@ -11,6 +11,7 @@ add_library(wireglass_core STATIC
     filter/display_filter.cpp
     flow/stream_reassembly.cpp
     analysis/statistics.cpp
+    analysis/traffic_organizer.cpp
     http/http_message.cpp
     http/http2.cpp
     http/websocket.cpp

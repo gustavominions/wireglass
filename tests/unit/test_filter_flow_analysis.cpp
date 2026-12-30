@@ -1,6 +1,7 @@
 #include "test_harness.hpp"
 
 #include "analysis/statistics.hpp"
+#include "analysis/traffic_organizer.hpp"
 #include "filter/display_filter.hpp"
 #include "flow/stream_reassembly.hpp"
 #include "packet/dissector.hpp"
@@ -111,6 +112,31 @@ int main() {
     WG_EXPECT(!stats.diagnostics.empty());
     WG_EXPECT(analysis::export_statistics_csv(stats).find("protocol,tcp,5") != std::string::npos);
     WG_EXPECT(analysis::export_statistics_json(stats).find("\"total_packets\": 5") != std::string::npos);
+
+    analysis::TrafficOrganizer org;
+    for (const auto& p : packets) {
+        const auto orig = org.classify_packet(p);
+        WG_EXPECT(!orig.process_name.empty());
+        WG_EXPECT(orig.service_label == "HTTP (80)");
+    }
+    WG_EXPECT(org.hosts().size() == 1);
+    WG_EXPECT(org.protocols().at("TCP") == 5);
+
+    http::HttpExchange ex1;
+    ex1.request.method = "GET";
+    ex1.request.scheme = "http";
+    ex1.request.host = "localhost";
+    ex1.request.port = 8080;
+    ex1.request.path = "/bodgeit/about.jsp";
+    ex1.has_response = true;
+    ex1.response.status_code = 200;
+    proxy::Scope sc;
+    sc.add_rule({true, "localhost", "/"});
+    const auto sites = analysis::TrafficOrganizer::build_hierarchical_sites({ex1}, sc);
+    WG_EXPECT(sites.count("http://localhost:8080") == 1);
+    const auto& root = sites.at("http://localhost:8080");
+    WG_EXPECT(root.children.count("bodgeit") == 1);
+    WG_EXPECT(root.children.at("bodgeit").children.count("GET:about.jsp") == 1);
 
     return wireglass::test::finish();
 }

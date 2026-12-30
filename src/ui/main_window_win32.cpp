@@ -1,6 +1,7 @@
 #include "ui/main_window.hpp"
 
 #include "analysis/statistics.hpp"
+#include "analysis/traffic_organizer.hpp"
 #include "capture/live_capture.hpp"
 #include "capture/pcap_file.hpp"
 #include "filter/display_filter.hpp"
@@ -437,6 +438,19 @@ struct AppState {
     int selected_iface_idx = 0;
     std::vector<capture::NetworkInterface> cached_ifaces;
     std::vector<packet::Packet> packets;
+    std::vector<analysis::PacketOrigin> packet_origins;
+    analysis::TrafficOrganizer organizer;
+    std::string tree_filter_process;
+    std::string tree_filter_host;
+    std::string tree_filter_protocol;
+    struct TreeNodeAction {
+        enum class Kind { none, select_iface, show_all, filter_process, filter_host, filter_protocol };
+        Kind kind = Kind::none;
+        int iface_idx = -1;
+        std::string value;
+    };
+    std::vector<TreeNodeAction> tree_actions;
+    uint64_t last_proc_refresh_tick = 0;
     std::map<uint64_t, packet::PacketAnnotation> annotations;
     std::vector<size_t> visible_indices;
     int selected_packet_row = -1;
@@ -489,15 +503,27 @@ struct AppState {
 
     void populate_sites_tree() {
         TreeView_DeleteAllItems(sites_tree);
+        tree_actions.clear();
 
-        TVINSERTSTRUCTA root_if{};
-        root_if.hParent = TVI_ROOT;
-        root_if.hInsertAfter = TVI_LAST;
-        root_if.item.mask = TVIF_TEXT | TVIF_PARAM;
-        root_if.item.pszText = const_cast<char*>("Capture Interfaces");
-        root_if.item.lParam = -1;
-        HTREEITEM if_parent = TreeView_InsertItem(sites_tree, &root_if);
+        auto add_node = [&](HTREEITEM parent, const std::string& label, TreeNodeAction action) -> HTREEITEM {
+            const LPARAM idx = static_cast<LPARAM>(tree_actions.size());
+            tree_actions.push_back(std::move(action));
+            TVINSERTSTRUCTA ins{};
+            ins.hParent = parent;
+            ins.hInsertAfter = TVI_LAST;
+            ins.item.mask = TVIF_TEXT | TVIF_PARAM;
+            ins.item.pszText = const_cast<char*>(label.c_str());
+            ins.item.lParam = idx;
+            return TreeView_InsertItem(sites_tree, &ins);
+        };
 
+        HTREEITEM all_node = add_node(
+            TVI_ROOT,
+            "All Traffic (" + std::to_string(packets.size()) + " pkts)",
+            {TreeNodeAction::Kind::show_all, -1, {}});
+        (void)all_node;
+
+        HTREEITEM if_parent = add_node(TVI_ROOT, "Capture Interfaces", {});
         for (size_t i = 0; i < cached_ifaces.size(); ++i) {
             const auto& iface = cached_ifaces[i];
             std::string ip_hint;
@@ -507,47 +533,64 @@ struct AppState {
             std::string label = iface.description.empty() ? iface.name : iface.description;
             if (!ip_hint.empty()) label += " [" + ip_hint + "]";
             if (static_cast<int>(i) == selected_iface_idx) label = "> " + label;
-            TVINSERTSTRUCTA item{};
-            item.hParent = if_parent;
-            item.hInsertAfter = TVI_LAST;
-            item.item.mask = TVIF_TEXT | TVIF_PARAM;
-            item.item.pszText = const_cast<char*>(label.c_str());
-            item.item.lParam = static_cast<LPARAM>(i);
-            TreeView_InsertItem(sites_tree, &item);
+            add_node(if_parent, label, {TreeNodeAction::Kind::select_iface, static_cast<int>(i), {}});
         }
         TreeView_Expand(sites_tree, if_parent, TVE_EXPAND);
 
-        TVINSERTSTRUCTA root_sites{};
-        root_sites.hParent = TVI_ROOT;
-        root_sites.hInsertAfter = TVI_LAST;
-        root_sites.item.mask = TVIF_TEXT | TVIF_PARAM;
-        root_sites.item.pszText = const_cast<char*>("Observed Sites (Proxy)");
-        root_sites.item.lParam = -2;
-        HTREEITEM sites_parent = TreeView_InsertItem(sites_tree, &root_sites);
-
-        const auto entries = tools::build_sitemap(http_proxy.history(), active_scope);
-        std::map<std::string, HTREEITEM> host_nodes;
-        for (const auto& e : entries) {
-            auto it = host_nodes.find(e.host);
-            if (it == host_nodes.end()) {
-                std::string hlabel = e.host + (e.in_scope ? " [in scope]" : "");
-                TVINSERTSTRUCTA hi{};
-                hi.hParent = sites_parent;
-                hi.hInsertAfter = TVI_LAST;
-                hi.item.mask = TVIF_TEXT | TVIF_PARAM;
-                hi.item.pszText = const_cast<char*>(hlabel.c_str());
-                hi.item.lParam = -3;
-                it = host_nodes.emplace(e.host, TreeView_InsertItem(sites_tree, &hi)).first;
+        HTREEITEM apps_parent = add_node(
+            TVI_ROOT,
+            "Applications (" + std::to_string(organizer.processes().size()) + ")",
+            {TreeNodeAction::Kind::show_all, -1, {}});
+        for (const auto& [pname, pgroup] : organizer.processes()) {
+            const std::string plabel = pname + " (" + std::to_string(pgroup.packet_count) + ")";
+            HTREEITEM pnode = add_node(apps_parent, plabel, {TreeNodeAction::Kind::filter_process, -1, pname});
+            for (const auto& [hip, hgroup] : pgroup.hosts) {
+                std::string hlabel = hgroup.hostname.empty() ? hip : (hgroup.hostname + " [" + hip + "]");
+                hlabel += " (" + std::to_string(hgroup.packet_count) + ")";
+                add_node(pnode, hlabel, {TreeNodeAction::Kind::filter_host, -1, hip});
             }
-            std::string plabel = e.method + " " + e.path + " (" + std::to_string(e.last_status) + ")";
-            TVINSERTSTRUCTA pi{};
-            pi.hParent = it->second;
-            pi.hInsertAfter = TVI_LAST;
-            pi.item.mask = TVIF_TEXT | TVIF_PARAM;
-            pi.item.pszText = const_cast<char*>(plabel.c_str());
-            pi.item.lParam = -4;
-            TreeView_InsertItem(sites_tree, &pi);
-            TreeView_Expand(sites_tree, it->second, TVE_EXPAND);
+        }
+        TreeView_Expand(sites_tree, apps_parent, TVE_EXPAND);
+
+        HTREEITEM hosts_parent = add_node(
+            TVI_ROOT,
+            "Hosts & Domains (" + std::to_string(organizer.hosts().size()) + ")",
+            {TreeNodeAction::Kind::show_all, -1, {}});
+        for (const auto& [hip, hgroup] : organizer.hosts()) {
+            std::string hlabel = hgroup.hostname.empty() ? hip : (hgroup.hostname + " (" + hip + ")");
+            if (!hgroup.services.empty()) {
+                hlabel += " [" + hgroup.services.begin()->first + "]";
+            }
+            hlabel += " - " + std::to_string(hgroup.packet_count);
+            add_node(hosts_parent, hlabel, {TreeNodeAction::Kind::filter_host, -1, hip});
+        }
+        TreeView_Expand(sites_tree, hosts_parent, TVE_EXPAND);
+
+        HTREEITEM proto_parent = add_node(
+            TVI_ROOT,
+            "Protocols (" + std::to_string(organizer.protocols().size()) + ")",
+            {TreeNodeAction::Kind::show_all, -1, {}});
+        for (const auto& [proto, cnt] : organizer.protocols()) {
+            add_node(
+                proto_parent,
+                proto + " (" + std::to_string(cnt) + ")",
+                {TreeNodeAction::Kind::filter_protocol, -1, proto});
+        }
+
+        HTREEITEM sites_parent = add_node(TVI_ROOT, "Sites (Proxy)", {});
+        const auto site_tree = analysis::TrafficOrganizer::build_hierarchical_sites(http_proxy.history(), active_scope);
+        auto insert_site_node = [&](auto&& self, HTREEITEM parent, const analysis::SiteTreeNode& node) -> void {
+            std::string label = node.label;
+            if (node.in_scope && node.is_folder) label += " [in scope]";
+            if (!node.is_folder && node.last_status > 0) label += " [" + std::to_string(node.last_status) + "]";
+            HTREEITEM item = add_node(parent, label, {});
+            for (const auto& [k, child] : node.children) {
+                self(self, item, child);
+            }
+            if (node.is_folder) TreeView_Expand(sites_tree, item, TVE_EXPAND);
+        };
+        for (const auto& [origin, root] : site_tree) {
+            insert_site_node(insert_site_node, sites_parent, root);
         }
         TreeView_Expand(sites_tree, sites_parent, TVE_EXPAND);
     }
@@ -557,7 +600,15 @@ struct AppState {
         for (size_t i = 0; i < packets.size(); ++i) {
             const auto it = annotations.find(packets[i].id);
             const packet::PacketAnnotation* ann = it == annotations.end() ? nullptr : &it->second;
-            if (active_filter.matches(packets[i], ann)) visible_indices.push_back(i);
+            if (!active_filter.matches(packets[i], ann)) continue;
+            if (!tree_filter_process.empty() && i < packet_origins.size() &&
+                packet_origins[i].process_name != tree_filter_process) continue;
+            if (!tree_filter_host.empty() &&
+                packets[i].source_endpoint != tree_filter_host &&
+                packets[i].destination_endpoint != tree_filter_host) continue;
+            if (!tree_filter_protocol.empty() &&
+                packets[i].top_protocol != tree_filter_protocol) continue;
+            visible_indices.push_back(i);
         }
 
         std::sort(visible_indices.begin(), visible_indices.end(), [&](size_t a, size_t b) {
@@ -565,10 +616,12 @@ struct AppState {
             const auto& pb = packets[b];
             bool less = false;
             switch (sort_col) {
-            case 2: less = pa.source_endpoint < pb.source_endpoint; break;
-            case 3: less = pa.destination_endpoint < pb.destination_endpoint; break;
-            case 4: less = pa.top_protocol < pb.top_protocol; break;
-            case 5: less = pa.captured_length < pb.captured_length; break;
+            case 2: less = (a < packet_origins.size() ? packet_origins[a].process_name : "") <
+                           (b < packet_origins.size() ? packet_origins[b].process_name : ""); break;
+            case 3: less = pa.source_endpoint < pb.source_endpoint; break;
+            case 4: less = pa.destination_endpoint < pb.destination_endpoint; break;
+            case 5: less = pa.top_protocol < pb.top_protocol; break;
+            case 6: less = pa.captured_length < pb.captured_length; break;
             default: less = pa.id < pb.id; break;
             }
             return sort_asc ? less : !less;
@@ -580,7 +633,8 @@ struct AppState {
         packet::Timestamp prev_ts = first_ts;
 
         for (size_t row_idx = 0; row_idx < visible_indices.size(); ++row_idx) {
-            const auto& pkt = packets[visible_indices[row_idx]];
+            const size_t idx = visible_indices[row_idx];
+            const auto& pkt = packets[idx];
             const int row = static_cast<int>(row_idx);
             const auto ann_it = annotations.find(pkt.id);
             const bool marked = ann_it != annotations.end() && ann_it->second.marked;
@@ -593,24 +647,31 @@ struct AppState {
             prev_ts = pkt.timestamp;
             const std::string len_str = std::to_string(pkt.captured_length);
 
+            const std::string proc_str = idx < packet_origins.size() ? packet_origins[idx].process_name : "";
+            const std::string src_str = organizer.format_endpoint(pkt.source_endpoint);
+            const std::string dst_str = organizer.format_endpoint(pkt.destination_endpoint);
+
             LVITEMA item{};
             item.mask = LVIF_TEXT;
             item.iItem = row;
             item.pszText = const_cast<char*>(id_str.c_str());
             ListView_InsertItem(packet_list, &item);
             ListView_SetItemText(packet_list, row, 1, time_buf);
-            ListView_SetItemText(packet_list, row, 2, const_cast<char*>(pkt.source_endpoint.c_str()));
-            ListView_SetItemText(packet_list, row, 3, const_cast<char*>(pkt.destination_endpoint.c_str()));
-            ListView_SetItemText(packet_list, row, 4, const_cast<char*>(pkt.top_protocol.c_str()));
-            ListView_SetItemText(packet_list, row, 5, const_cast<char*>(len_str.c_str()));
-            ListView_SetItemText(packet_list, row, 6, const_cast<char*>(pkt.info.c_str()));
+            ListView_SetItemText(packet_list, row, 2, const_cast<char*>(proc_str.c_str()));
+            ListView_SetItemText(packet_list, row, 3, const_cast<char*>(src_str.c_str()));
+            ListView_SetItemText(packet_list, row, 4, const_cast<char*>(dst_str.c_str()));
+            ListView_SetItemText(packet_list, row, 5, const_cast<char*>(pkt.top_protocol.c_str()));
+            ListView_SetItemText(packet_list, row, 6, const_cast<char*>(len_str.c_str()));
+            ListView_SetItemText(packet_list, row, 7, const_cast<char*>(pkt.info.c_str()));
         }
 
         std::ostringstream st;
         st << "Packets: " << packets.size() << " (shown: " << visible_indices.size() << ")";
+        if (!tree_filter_process.empty()) st << "  |  App: " << tree_filter_process;
+        if (!tree_filter_host.empty()) st << "  |  Host: " << organizer.format_endpoint(tree_filter_host);
+        if (!tree_filter_protocol.empty()) st << "  |  Protocol: " << tree_filter_protocol;
         if (live_capture.running()) st << "  |  Live Capture: ACTIVE";
         if (http_proxy.running()) st << "  |  Proxy: 127.0.0.1:" << http_proxy.bound_port();
-        st << "  |  Scope rules: " << active_scope.rules().size();
         set_status(st.str());
     }
 
@@ -958,7 +1019,7 @@ struct AppState {
         MoveWindow(stats_list, rx, by + 30, rw / 2 - 4, std::max(40, bh - 30), TRUE);
         MoveWindow(stats_chart, rx + rw / 2 + 4, by + 30, rw - (rw / 2 + 4), std::max(40, bh - 30), TRUE);
 
-        ListView_SetColumnWidth(packet_list, 6, LVSCW_AUTOSIZE_USEHEADER);
+        ListView_SetColumnWidth(packet_list, 7, LVSCW_AUTOSIZE_USEHEADER);
         ListView_SetColumnWidth(proxy_list, 6, LVSCW_AUTOSIZE_USEHEADER);
         ListView_SetColumnWidth(alerts_list, 6, LVSCW_AUTOSIZE_USEHEADER);
         ListView_SetColumnWidth(ws_list, 5, LVSCW_AUTOSIZE_USEHEADER);
@@ -979,13 +1040,17 @@ void open_capture_dialog(AppState& state) {
     if (!GetOpenFileNameA(&ofn)) return;
 
     state.packets.clear();
+    state.packet_origins.clear();
+    state.organizer.clear();
     const auto summary = capture::read_capture_file(path_buf, [&](packet::Packet&& pkt) {
+        state.packet_origins.push_back(state.organizer.classify_packet(pkt));
         state.packets.push_back(std::move(pkt));
         return true;
     });
     for (const auto& [pid, comment] : summary.packet_comments) state.annotations[pid].comment = comment;
     if (!summary.error.empty()) MessageBoxA(state.main_hwnd, summary.error.c_str(), "Capture Read Warning", MB_ICONWARNING | MB_OK);
     state.current_capture_path = path_buf;
+    state.populate_sites_tree();
     state.refresh_packet_list();
     if (!state.packets.empty()) state.show_packet_details(0);
 }
@@ -1348,13 +1413,14 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         set_cue_banner(state->bpf_edit, L"optional (Npcap)");
         state->promisc_chk = make_btn(kCtrlPromisc, "Promiscuous", BS_AUTOCHECKBOX);
         state->packet_list = make_lv(kCtrlPacketList);
-        add_lv_column(state->packet_list, 0, "No.", 55);
-        add_lv_column(state->packet_list, 1, "Time", 85);
-        add_lv_column(state->packet_list, 2, "Source", 145);
-        add_lv_column(state->packet_list, 3, "Destination", 145);
-        add_lv_column(state->packet_list, 4, "Protocol", 70);
-        add_lv_column(state->packet_list, 5, "Length", 60);
-        add_lv_column(state->packet_list, 6, "Info", 380);
+        add_lv_column(state->packet_list, 0, "No.", 50);
+        add_lv_column(state->packet_list, 1, "Time", 78);
+        add_lv_column(state->packet_list, 2, "Process", 115);
+        add_lv_column(state->packet_list, 3, "Source", 135);
+        add_lv_column(state->packet_list, 4, "Destination", 175);
+        add_lv_column(state->packet_list, 5, "Protocol", 68);
+        add_lv_column(state->packet_list, 6, "Length", 56);
+        add_lv_column(state->packet_list, 7, "Info", 320);
 
         state->lbl_proxy_bind = state->make_label(cs->hInstance, "Bind:");
         state->proxy_host = make_edit(kCtrlProxyHost, "127.0.0.1", ES_AUTOHSCROLL);
@@ -1533,7 +1599,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (state->live_capture.running()) {
                 auto batch = state->live_capture.drain_packets(256);
                 if (!batch.empty()) {
-                    for (auto& p : batch) state->packets.push_back(std::move(p));
+                    const uint64_t now_tick = GetTickCount64();
+                    if (now_tick - state->last_proc_refresh_tick >= 1000) {
+                        state->organizer.refresh_process_table();
+                        state->last_proc_refresh_tick = now_tick;
+                    }
+                    for (auto& p : batch) {
+                        state->packet_origins.push_back(state->organizer.classify_packet(p));
+                        state->packets.push_back(std::move(p));
+                    }
+                    state->populate_sites_tree();
                     state->refresh_packet_list();
                 }
             }
@@ -1578,10 +1653,34 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (state->bot_active == 3) state->refresh_ws_history();
             } else if (hdr->idFrom == kCtrlSitesTree && hdr->code == TVN_SELCHANGED) {
                 auto* tv = reinterpret_cast<NMTREEVIEWA*>(lp);
-                const LPARAM idx = tv->itemNew.lParam;
-                if (idx >= 0 && static_cast<size_t>(idx) < state->cached_ifaces.size()) {
-                    state->selected_iface_idx = static_cast<int>(idx);
-                    state->set_status("Selected interface: " + state->cached_ifaces[static_cast<size_t>(idx)].description);
+                const size_t idx = static_cast<size_t>(tv->itemNew.lParam);
+                if (idx < state->tree_actions.size()) {
+                    const auto act = state->tree_actions[idx];
+                    if (act.kind == AppState::TreeNodeAction::Kind::select_iface &&
+                        act.iface_idx >= 0 && static_cast<size_t>(act.iface_idx) < state->cached_ifaces.size()) {
+                        state->selected_iface_idx = act.iface_idx;
+                        state->set_status("Selected interface: " + state->cached_ifaces[static_cast<size_t>(act.iface_idx)].description);
+                    } else if (act.kind == AppState::TreeNodeAction::Kind::show_all) {
+                        state->tree_filter_process.clear();
+                        state->tree_filter_host.clear();
+                        state->tree_filter_protocol.clear();
+                        state->refresh_packet_list();
+                    } else if (act.kind == AppState::TreeNodeAction::Kind::filter_process) {
+                        state->tree_filter_process = act.value;
+                        state->tree_filter_host.clear();
+                        state->tree_filter_protocol.clear();
+                        state->refresh_packet_list();
+                    } else if (act.kind == AppState::TreeNodeAction::Kind::filter_host) {
+                        state->tree_filter_process.clear();
+                        state->tree_filter_host = act.value;
+                        state->tree_filter_protocol.clear();
+                        state->refresh_packet_list();
+                    } else if (act.kind == AppState::TreeNodeAction::Kind::filter_protocol) {
+                        state->tree_filter_process.clear();
+                        state->tree_filter_host.clear();
+                        state->tree_filter_protocol = act.value;
+                        state->refresh_packet_list();
+                    }
                 }
             } else if (hdr->idFrom == kCtrlPacketList && hdr->code == LVN_ITEMCHANGED) {
                 auto* lv = reinterpret_cast<NMLISTVIEW*>(lp);
