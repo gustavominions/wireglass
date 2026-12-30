@@ -64,6 +64,12 @@ enum CommandId : int {
     kCtrlFilterEdit = 2100,
     kCtrlFilterApply = 2101,
     kCtrlFilterClear = 2102,
+    kCtrlCapIface = 2106,
+    kCtrlCapBpf = 2107,
+    kCtrlCapPromisc = 2108,
+    kCtrlCapStart = 2109,
+    kCtrlCapPause = 2110,
+    kCtrlCapStop = 2111,
     kCtrlPacketList = 2103,
     kCtrlDetailTree = 2104,
     kCtrlHexView = 2105,
@@ -118,6 +124,14 @@ enum CommandId : int {
     kCtrlScanActive = 2601,
     kCtrlScanList = 2602,
 
+    kCtrlWsClear = 2700,
+    kCtrlWsList = 2701,
+    kCtrlWsDetail = 2702,
+
+    kCtrlStatsRefresh = 2800,
+    kCtrlStatsList = 2801,
+    kCtrlStatsChart = 2802,
+
     kTimerPoll = 3001
 };
 
@@ -160,9 +174,19 @@ struct AppState {
     HWND filter_edit = nullptr;
     HWND filter_apply = nullptr;
     HWND filter_clear = nullptr;
+    HWND cap_iface = nullptr;
+    HWND cap_bpf = nullptr;
+    HWND cap_promisc = nullptr;
+    HWND cap_start = nullptr;
+    HWND cap_pause = nullptr;
+    HWND cap_stop = nullptr;
     HWND packet_list = nullptr;
     HWND detail_tree = nullptr;
     HWND hex_view = nullptr;
+    std::vector<capture::NetworkInterface> cached_ifaces;
+    int split_percent = 45;
+    int splitter_y = 0;
+    bool dragging_splitter = false;
 
     HWND proxy_host = nullptr;
     HWND proxy_port = nullptr;
@@ -213,6 +237,15 @@ struct AppState {
     HWND scan_run = nullptr;
     HWND scan_active = nullptr;
     HWND scan_list = nullptr;
+
+    HWND ws_clear = nullptr;
+    HWND ws_list = nullptr;
+    HWND ws_detail = nullptr;
+    std::vector<http::WsMessageRecord> ws_snapshot;
+
+    HWND stats_refresh = nullptr;
+    HWND stats_list = nullptr;
+    HWND stats_chart = nullptr;
 
     int active_tab = 0;
     int ts_mode = 0; // 0 = relative, 1 = delta, 2 = absolute
@@ -419,10 +452,86 @@ struct AppState {
         }
     }
 
+    void refresh_ws_history() {
+        const auto fresh = http_proxy.ws_history();
+        if (fresh.size() == ws_snapshot.size()) return;
+        ws_snapshot = fresh;
+        ListView_DeleteAllItems(ws_list);
+        for (size_t i = 0; i < ws_snapshot.size(); ++i) {
+            const auto& m = ws_snapshot[i];
+            const std::string id_s = std::to_string(m.id);
+            const std::string conn_s = std::to_string(m.connection_id);
+            const std::string len_s = std::to_string(m.payload.size());
+            std::string preview;
+            if (m.opcode == 1) {
+                preview.assign(reinterpret_cast<const char*>(m.payload.data()), std::min<size_t>(m.payload.size(), 64));
+            } else {
+                preview = "[binary " + len_s + " bytes]";
+            }
+            LVITEMA item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = static_cast<int>(i);
+            item.pszText = const_cast<char*>(id_s.c_str());
+            ListView_InsertItem(ws_list, &item);
+            ListView_SetItemText(ws_list, static_cast<int>(i), 1, const_cast<char*>(conn_s.c_str()));
+            ListView_SetItemText(ws_list, static_cast<int>(i), 2, const_cast<char*>(m.client_to_server ? "C -> S" : "S -> C"));
+            ListView_SetItemText(ws_list, static_cast<int>(i), 3, const_cast<char*>(http::ws_opcode_label(m.opcode)));
+            ListView_SetItemText(ws_list, static_cast<int>(i), 4, const_cast<char*>(len_s.c_str()));
+            ListView_SetItemText(ws_list, static_cast<int>(i), 5, const_cast<char*>(preview.c_str()));
+        }
+    }
+
+    void refresh_statistics_tab() {
+        const auto stats = analysis::compute_statistics(packets);
+        ListView_DeleteAllItems(stats_list);
+        int row = 0;
+        for (const auto& c : stats.conversations) {
+            const std::string pkts = std::to_string(c.packets);
+            const std::string bytes = std::to_string(c.bytes);
+            char dur[32];
+            std::snprintf(dur, sizeof(dur), "%.3f", c.duration_seconds);
+            LVITEMA item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = row;
+            item.pszText = const_cast<char*>(c.endpoint_a.c_str());
+            ListView_InsertItem(stats_list, &item);
+            ListView_SetItemText(stats_list, row, 1, const_cast<char*>(c.endpoint_b.c_str()));
+            ListView_SetItemText(stats_list, row, 2, const_cast<char*>(c.protocol.c_str()));
+            ListView_SetItemText(stats_list, row, 3, const_cast<char*>(pkts.c_str()));
+            ListView_SetItemText(stats_list, row, 4, const_cast<char*>(bytes.c_str()));
+            ListView_SetItemText(stats_list, row, 5, dur);
+            ++row;
+        }
+
+        std::ostringstream out;
+        out << "=== Protocol Hierarchy ===\n";
+        for (const auto& [proto, cnt] : stats.protocol_counts) {
+            out << "  " << proto << ": " << cnt << " packets\n";
+        }
+        out << "\n=== Packet Rate Over Time (packets/sec) ===\n";
+        size_t max_p = 1;
+        for (const auto& tb : stats.rate_series) max_p = std::max(max_p, tb.packets);
+        for (const auto& tb : stats.rate_series) {
+            const size_t bars = (tb.packets * 30) / max_p;
+            out << "  t=" << tb.second << " | " << std::string(std::max<size_t>(1, bars), '#')
+                << " " << tb.packets << " pkts (" << tb.bytes << " B)\n";
+        }
+        out << "\n=== Flow Sequence Diagram (first 30 packets) ===\n";
+        const size_t seq_n = std::min<size_t>(packets.size(), 30);
+        for (size_t i = 0; i < seq_n; ++i) {
+            const auto& p = packets[i];
+            out << "  #" << p.id << "  " << p.source_endpoint << " ---> " << p.destination_endpoint
+                << "  [" << p.top_protocol << "] " << p.info << "\n";
+        }
+        SetWindowTextA(stats_chart, to_crlf(out.str()).c_str());
+    }
+
     void update_tab_visibility() {
         auto show = [](HWND h, bool vis) { ShowWindow(h, vis ? SW_SHOW : SW_HIDE); };
         const bool t0 = (active_tab == 0);
         show(filter_edit, t0); show(filter_apply, t0); show(filter_clear, t0);
+        show(cap_iface, t0); show(cap_bpf, t0); show(cap_promisc, t0);
+        show(cap_start, t0); show(cap_pause, t0); show(cap_stop, t0);
         show(packet_list, t0); show(detail_tree, t0); show(hex_view, t0);
 
         const bool t1 = (active_tab == 1);
@@ -453,6 +562,12 @@ struct AppState {
 
         const bool t7 = (active_tab == 7);
         show(scan_run, t7); show(scan_active, t7); show(scan_list, t7);
+
+        const bool t8 = (active_tab == 8);
+        show(ws_clear, t8); show(ws_list, t8); show(ws_detail, t8);
+
+        const bool t9 = (active_tab == 9);
+        show(stats_refresh, t9); show(stats_list, t9); show(stats_chart, t9);
     }
 
     void layout(int width, int height) {
@@ -476,9 +591,22 @@ struct AppState {
         MoveWindow(filter_edit, x, y, w - 160, 24, TRUE);
         MoveWindow(filter_apply, x + w - 154, y, 74, 24, TRUE);
         MoveWindow(filter_clear, x + w - 74, y, 74, 24, TRUE);
-        MoveWindow(packet_list, x, body_y, w, top_h, TRUE);
-        MoveWindow(detail_tree, x, body_y + top_h + 6, w / 2 - 3, bot_h, TRUE);
-        MoveWindow(hex_view, x + w / 2 + 3, body_y + top_h + 6, w - (w / 2 + 3), bot_h, TRUE);
+        const int cap_y = y + 28;
+        MoveWindow(cap_iface, x, cap_y, 240, 220, TRUE);
+        MoveWindow(cap_bpf, x + 246, cap_y, 200, 24, TRUE);
+        MoveWindow(cap_promisc, x + 452, cap_y, 92, 24, TRUE);
+        MoveWindow(cap_start, x + 550, cap_y, 70, 24, TRUE);
+        MoveWindow(cap_pause, x + 624, cap_y, 70, 24, TRUE);
+        MoveWindow(cap_stop, x + 698, cap_y, 70, 24, TRUE);
+
+        const int cap_body_y = cap_y + 30;
+        const int cap_body_h = std::max(80, h - 58);
+        const int cap_top_h = (cap_body_h * std::clamp(split_percent, 20, 80)) / 100;
+        const int cap_bot_h = std::max(40, cap_body_h - cap_top_h - 6);
+        splitter_y = cap_body_y + cap_top_h + 3;
+        MoveWindow(packet_list, x, cap_body_y, w, cap_top_h, TRUE);
+        MoveWindow(detail_tree, x, cap_body_y + cap_top_h + 6, w / 2 - 3, cap_bot_h, TRUE);
+        MoveWindow(hex_view, x + w / 2 + 3, cap_body_y + cap_top_h + 6, w - (w / 2 + 3), cap_bot_h, TRUE);
 
         MoveWindow(proxy_host, x, y, 100, 24, TRUE);
         MoveWindow(proxy_port, x + 104, y, 56, 24, TRUE);
@@ -529,6 +657,14 @@ struct AppState {
         MoveWindow(scan_run, x, y, 190, 24, TRUE);
         MoveWindow(scan_active, x + 198, y, 220, 24, TRUE);
         MoveWindow(scan_list, x, body_y, w, body_h, TRUE);
+
+        MoveWindow(ws_clear, x, y, 120, 24, TRUE);
+        MoveWindow(ws_list, x, body_y, w, top_h, TRUE);
+        MoveWindow(ws_detail, x, body_y + top_h + 6, w, bot_h, TRUE);
+
+        MoveWindow(stats_refresh, x, y, 160, 24, TRUE);
+        MoveWindow(stats_list, x, body_y, w, top_h, TRUE);
+        MoveWindow(stats_chart, x, body_y + top_h + 6, w, bot_h, TRUE);
     }
 };
 
@@ -791,8 +927,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         state->tab = CreateWindowExA(0, WC_TABCONTROLA, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                      0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(kCtrlTab), cs->hInstance, nullptr);
         set_font(state->tab);
-        const char* tab_names[] = {"Capture", "Proxy", "Repeater", "Intruder", "Decoder", "Comparer", "Sitemap & Scope", "Scanner"};
-        for (int i = 0; i < 8; ++i) {
+        const char* tab_names[] = {
+            "Capture", "Proxy", "Repeater", "Intruder", "Decoder",
+            "Comparer", "Sitemap & Scope", "Scanner", "WebSockets", "Statistics"};
+        for (int i = 0; i < 10; ++i) {
             TCITEMA ti{};
             ti.mask = TCIF_TEXT;
             ti.pszText = const_cast<char*>(tab_names[i]);
@@ -805,6 +943,23 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         state->filter_edit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 100, 24, hwnd, reinterpret_cast<HMENU>(kCtrlFilterEdit), cs->hInstance, nullptr);
         state->filter_apply = CreateWindowExA(0, "BUTTON", "Apply", WS_CHILD, 0, 0, 74, 24, hwnd, reinterpret_cast<HMENU>(kCtrlFilterApply), cs->hInstance, nullptr);
         state->filter_clear = CreateWindowExA(0, "BUTTON", "Clear", WS_CHILD, 0, 0, 74, 24, hwnd, reinterpret_cast<HMENU>(kCtrlFilterClear), cs->hInstance, nullptr);
+        state->cap_iface = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 240, 220, hwnd, reinterpret_cast<HMENU>(kCtrlCapIface), cs->hInstance, nullptr);
+        {
+            std::string if_err;
+            state->cached_ifaces = capture::LiveCapture::enumerate_interfaces(if_err);
+            for (const auto& iface : state->cached_ifaces) {
+                const std::string label = iface.description.empty() ? iface.name : (iface.description + " (" + iface.name + ")");
+                SendMessageA(state->cap_iface, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            }
+            if (!state->cached_ifaces.empty()) SendMessageA(state->cap_iface, CB_SETCURSEL, 0, 0);
+        }
+        state->cap_bpf = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 200, 24, hwnd, reinterpret_cast<HMENU>(kCtrlCapBpf), cs->hInstance, nullptr);
+        state->cap_promisc = CreateWindowExA(0, "BUTTON", "Promiscuous", WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 92, 24, hwnd, reinterpret_cast<HMENU>(kCtrlCapPromisc), cs->hInstance, nullptr);
+        state->cap_start = CreateWindowExA(0, "BUTTON", "Capture", WS_CHILD, 0, 0, 70, 24, hwnd, reinterpret_cast<HMENU>(kCtrlCapStart), cs->hInstance, nullptr);
+        state->cap_pause = CreateWindowExA(0, "BUTTON", "Pause", WS_CHILD, 0, 0, 70, 24, hwnd, reinterpret_cast<HMENU>(kCtrlCapPause), cs->hInstance, nullptr);
+        state->cap_stop = CreateWindowExA(0, "BUTTON", "Stop", WS_CHILD, 0, 0, 70, 24, hwnd, reinterpret_cast<HMENU>(kCtrlCapStop), cs->hInstance, nullptr);
+        set_font(state->cap_iface); set_font(state->cap_bpf); set_font(state->cap_promisc);
+        set_font(state->cap_start); set_font(state->cap_pause); set_font(state->cap_stop);
         state->packet_list = CreateWindowExA(WS_EX_CLIENTEDGE, WC_LISTVIEWA, "", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(kCtrlPacketList), cs->hInstance, nullptr);
         ListView_SetExtendedListViewStyle(state->packet_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
         add_lv_column(state->packet_list, 0, "No.", 55);
@@ -918,6 +1073,30 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         add_lv_column(state->scan_list, 6, "Evidence", 260);
         set_font(state->scan_run); set_font(state->scan_active); set_font(state->scan_list);
 
+        state->ws_clear = CreateWindowExA(0, "BUTTON", "Clear WS History", WS_CHILD, 0, 0, 120, 24, hwnd, reinterpret_cast<HMENU>(kCtrlWsClear), cs->hInstance, nullptr);
+        state->ws_list = CreateWindowExA(WS_EX_CLIENTEDGE, WC_LISTVIEWA, "", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(kCtrlWsList), cs->hInstance, nullptr);
+        ListView_SetExtendedListViewStyle(state->ws_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        add_lv_column(state->ws_list, 0, "#", 50);
+        add_lv_column(state->ws_list, 1, "Conn", 60);
+        add_lv_column(state->ws_list, 2, "Direction", 80);
+        add_lv_column(state->ws_list, 3, "Opcode", 90);
+        add_lv_column(state->ws_list, 4, "Bytes", 70);
+        add_lv_column(state->ws_list, 5, "Preview", 420);
+        state->ws_detail = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL, 0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(kCtrlWsDetail), cs->hInstance, nullptr);
+        set_font(state->ws_clear); set_font(state->ws_list); set_font(state->ws_detail, true);
+
+        state->stats_refresh = CreateWindowExA(0, "BUTTON", "Refresh Statistics", WS_CHILD, 0, 0, 160, 24, hwnd, reinterpret_cast<HMENU>(kCtrlStatsRefresh), cs->hInstance, nullptr);
+        state->stats_list = CreateWindowExA(WS_EX_CLIENTEDGE, WC_LISTVIEWA, "", WS_CHILD | LVS_REPORT | LVS_SINGLESEL, 0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(kCtrlStatsList), cs->hInstance, nullptr);
+        ListView_SetExtendedListViewStyle(state->stats_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        add_lv_column(state->stats_list, 0, "Endpoint A", 180);
+        add_lv_column(state->stats_list, 1, "Endpoint B", 180);
+        add_lv_column(state->stats_list, 2, "Protocol", 90);
+        add_lv_column(state->stats_list, 3, "Packets", 80);
+        add_lv_column(state->stats_list, 4, "Bytes", 90);
+        add_lv_column(state->stats_list, 5, "Duration (s)", 95);
+        state->stats_chart = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL, 0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(kCtrlStatsChart), cs->hInstance, nullptr);
+        set_font(state->stats_refresh); set_font(state->stats_list); set_font(state->stats_chart, true);
+
         state->update_tab_visibility();
         state->set_status("Ready");
         SetTimer(hwnd, kTimerPoll, 200, nullptr);
@@ -927,6 +1106,49 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         if (state) state->layout(LOWORD(lp), HIWORD(lp));
         return 0;
+
+    case WM_SETCURSOR:
+        if (state && state->active_tab == 0) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (std::abs(pt.y - state->splitter_y) <= 5) {
+                SetCursor(LoadCursorA(nullptr, IDC_SIZENS));
+                return TRUE;
+            }
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+
+    case WM_LBUTTONDOWN:
+        if (state && state->active_tab == 0) {
+            const int my = static_cast<int>(static_cast<short>(HIWORD(lp)));
+            if (std::abs(my - state->splitter_y) <= 5) {
+                state->dragging_splitter = true;
+                SetCapture(hwnd);
+                return 0;
+            }
+        }
+        break;
+
+    case WM_MOUSEMOVE:
+        if (state && state->dragging_splitter) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int my = static_cast<int>(static_cast<short>(HIWORD(lp)));
+            const int usable = std::max(100, static_cast<int>(rc.bottom) - 130);
+            state->split_percent = std::clamp(((my - 95) * 100) / usable, 20, 80);
+            state->layout(rc.right, rc.bottom);
+            return 0;
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (state && state->dragging_splitter) {
+            state->dragging_splitter = false;
+            ReleaseCapture();
+            return 0;
+        }
+        break;
 
     case WM_TIMER:
         if (state && wp == kTimerPoll) {
@@ -939,6 +1161,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (state->http_proxy.running()) {
                 state->refresh_proxy_history();
+                state->refresh_ws_history();
                 const auto pending = state->http_proxy.pending_intercepts();
                 if (!pending.empty() && state->active_intercept_id != pending.front().id) {
                     state->active_intercept_id = pending.front().id;
@@ -961,6 +1184,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (hdr->idFrom == kCtrlTab && hdr->code == TCN_SELCHANGE) {
                 state->active_tab = TabCtrl_GetCurSel(state->tab);
                 state->update_tab_visibility();
+                if (state->active_tab == 9) state->refresh_statistics_tab();
+                else if (state->active_tab == 8) state->refresh_ws_history();
+            } else if (hdr->idFrom == kCtrlWsList && hdr->code == LVN_ITEMCHANGED) {
+                auto* lv = reinterpret_cast<NMLISTVIEW*>(lp);
+                if ((lv->uNewState & LVIS_SELECTED) != 0 &&
+                    lv->iItem >= 0 && static_cast<size_t>(lv->iItem) < state->ws_snapshot.size()) {
+                    const auto& m = state->ws_snapshot[static_cast<size_t>(lv->iItem)];
+                    const std::string dump = packet::format_hex_dump(m.payload);
+                    SetWindowTextA(state->ws_detail, to_crlf(dump).c_str());
+                }
             } else if (hdr->idFrom == kCtrlPacketList && hdr->code == LVN_ITEMCHANGED) {
                 auto* lv = reinterpret_cast<NMLISTVIEW*>(lp);
                 if ((lv->uNewState & LVIS_SELECTED) != 0) state->show_packet_details(lv->iItem);
@@ -1200,6 +1433,52 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowTextA(state->filter_edit, "");
             state->active_filter = {};
             state->refresh_packet_list();
+            break;
+        case kCtrlCapStart: {
+            const int sel = static_cast<int>(SendMessageA(state->cap_iface, CB_GETCURSEL, 0, 0));
+            if (sel < 0 || static_cast<size_t>(sel) >= state->cached_ifaces.size()) {
+                MessageBoxA(hwnd, "Select a network interface first.", "Live Capture", MB_ICONWARNING | MB_OK);
+                break;
+            }
+            capture::LiveCaptureOptions opts;
+            opts.interface_name = state->cached_ifaces[static_cast<size_t>(sel)].name;
+            opts.bpf_filter = get_window_text(state->cap_bpf);
+            opts.promiscuous = SendMessageA(state->cap_promisc, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            std::string err;
+            if (!opts.bpf_filter.empty() && !capture::LiveCapture::validate_bpf_filter(opts.bpf_filter, err)) {
+                MessageBoxA(hwnd, ("Invalid BPF filter: " + err).c_str(), "BPF Error", MB_ICONERROR | MB_OK);
+                break;
+            }
+            if (!state->live_capture.start(opts, err)) {
+                MessageBoxA(hwnd, err.c_str(), "Live Capture Failed", MB_ICONERROR | MB_OK);
+            } else {
+                state->set_status("Capturing on " + opts.interface_name);
+            }
+            break;
+        }
+        case kCtrlCapPause:
+            if (state->live_capture.paused()) {
+                state->live_capture.resume();
+                SetWindowTextA(state->cap_pause, "Pause");
+                state->set_status("Live capture resumed");
+            } else {
+                state->live_capture.pause();
+                SetWindowTextA(state->cap_pause, "Resume");
+                state->set_status("Live capture paused");
+            }
+            break;
+        case kCtrlCapStop:
+            state->live_capture.stop();
+            state->set_status("Live capture stopped");
+            break;
+        case kCtrlWsClear:
+            state->http_proxy.clear_ws_history();
+            state->ws_snapshot.clear();
+            ListView_DeleteAllItems(state->ws_list);
+            SetWindowTextA(state->ws_detail, "");
+            break;
+        case kCtrlStatsRefresh:
+            state->refresh_statistics_tab();
             break;
         case kCtrlProxyToggle:
             if (state->http_proxy.running()) {

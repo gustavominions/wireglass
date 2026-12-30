@@ -58,4 +58,23 @@ if(WIREGLASS_BUILD_UI AND WIN32)
         ui/main_window_win32.cpp
     )
     target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings comctl32 comdlg32 gdi32 user32)
+elseif(WIREGLASS_BUILD_UI)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(GTK3 QUIET gtk+-3.0)
+    endif()
+    if(GTK3_FOUND)
+        add_executable(wireglass
+            app/main_posix.cpp
+            ui/main_window_gtk.cpp
+        )
+        target_include_directories(wireglass PRIVATE ${GTK3_INCLUDE_DIRS})
+        target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings ${GTK3_LIBRARIES})
+    else()
+        add_executable(wireglass
+            app/main_posix.cpp
+            ui/main_window_cli.cpp
+        )
+        target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings)
+    endif()
 endif()
