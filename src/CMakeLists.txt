@@ -20,6 +20,8 @@ add_library(wireglass_core STATIC
     tools/intruder.cpp
     tools/active_scanner.cpp
     storage/project_file.cpp
+    storage/profiles.cpp
+    extension/extension_api.cpp
 )
 
 target_include_directories(wireglass_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

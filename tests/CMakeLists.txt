@@ -23,6 +23,11 @@ target_link_libraries(test_tls_compression PRIVATE wireglass_core wireglass_warn
 target_include_directories(test_tls_compression PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME tls_compression COMMAND test_tls_compression)
 
+add_executable(test_profiles_extensions unit/test_profiles_extensions.cpp)
+target_link_libraries(test_profiles_extensions PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_profiles_extensions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME profiles_extensions COMMAND test_profiles_extensions)
+
 add_executable(test_proxy_integration integration/test_proxy_integration.cpp)
 target_link_libraries(test_proxy_integration PRIVATE wireglass_core wireglass_warnings)
 target_include_directories(test_proxy_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
