@@ -260,4 +260,74 @@ const char* reassembly_status_name(ReassemblyStatus status) noexcept {
     return "unknown";
 }
 
+std::vector<http::HttpRequest> reconstruct_http_requests(const StreamDirection& dir) {
+    std::vector<http::HttpRequest> out;
+    size_t pos = 0;
+    const std::string_view view(reinterpret_cast<const char*>(dir.bytes.data()), dir.bytes.size());
+    while (pos < view.size()) {
+        const size_t hdr_end = view.find("\r\n\r\n", pos);
+        if (hdr_end == std::string_view::npos) break;
+        const size_t body_start = hdr_end + 4;
+        http::HttpRequest req;
+        std::string err;
+        if (!http::parse_http_request(
+                std::span<const uint8_t>(dir.bytes.data() + pos, body_start - pos),
+                req,
+                err)) {
+            break;
+        }
+        size_t content_len = 0;
+        if (const auto cl = req.first_header("Content-Length")) {
+            try {
+                content_len = std::stoull(*cl);
+            } catch (const std::exception&) {
+                content_len = 0;
+            }
+        }
+        const size_t avail = std::min(content_len, dir.bytes.size() - body_start);
+        req.body.assign(
+            dir.bytes.begin() + static_cast<std::ptrdiff_t>(body_start),
+            dir.bytes.begin() + static_cast<std::ptrdiff_t>(body_start + avail));
+        out.push_back(std::move(req));
+        pos = body_start + avail;
+    }
+    return out;
+}
+
+std::vector<http::HttpResponse> reconstruct_http_responses(const StreamDirection& dir) {
+    std::vector<http::HttpResponse> out;
+    size_t pos = 0;
+    const std::string_view view(reinterpret_cast<const char*>(dir.bytes.data()), dir.bytes.size());
+    while (pos < view.size()) {
+        const size_t hdr_end = view.find("\r\n\r\n", pos);
+        if (hdr_end == std::string_view::npos) break;
+        const size_t body_start = hdr_end + 4;
+        http::HttpResponse resp;
+        std::string err;
+        if (!http::parse_http_response(
+                std::span<const uint8_t>(dir.bytes.data() + pos, body_start - pos),
+                resp,
+                err)) {
+            break;
+        }
+        size_t content_len = 0;
+        if (const auto cl = resp.first_header("Content-Length")) {
+            try {
+                content_len = std::stoull(*cl);
+            } catch (const std::exception&) {
+                content_len = 0;
+            }
+        } else {
+            content_len = dir.bytes.size() - body_start;
+        }
+        const size_t avail = std::min(content_len, dir.bytes.size() - body_start);
+        resp.body.assign(
+            dir.bytes.begin() + static_cast<std::ptrdiff_t>(body_start),
+            dir.bytes.begin() + static_cast<std::ptrdiff_t>(body_start + avail));
+        out.push_back(std::move(resp));
+        pos = body_start + avail;
+    }
+    return out;
+}
+
 }

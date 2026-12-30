@@ -1,5 +1,6 @@
 #pragma once
 
+#include "http/http_message.hpp"
 #include "packet/packet.hpp"
 
 #include <cstddef>
@@ -56,6 +57,8 @@ struct FlowTable {
 };
 
 FlowTable reconstruct_flows(const std::vector<packet::Packet>& packets);
+std::vector<http::HttpRequest> reconstruct_http_requests(const StreamDirection& dir);
+std::vector<http::HttpResponse> reconstruct_http_responses(const StreamDirection& dir);
 const char* reassembly_status_name(ReassemblyStatus status) noexcept;
 
 }

@@ -5,6 +5,7 @@ add_library(wireglass_core STATIC
     packet/dissectors/ip.cpp
     packet/dissectors/transport.cpp
     packet/dissectors/application.cpp
+    packet/dissectors/extended.cpp
     capture/pcap_file.cpp
     capture/live_capture.cpp
     filter/display_filter.cpp

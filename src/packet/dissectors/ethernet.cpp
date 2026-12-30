@@ -81,6 +81,8 @@ void dissect_ethernet(Packet& packet, size_t offset) {
         dissect_ipv6(packet, cursor);
     } else if (ethertype == 0x0806) {
         dissect_arp(packet, cursor);
+    } else if (ethertype == 0x88CC) {
+        dissect_lldp(packet, cursor);
     }
 }
 

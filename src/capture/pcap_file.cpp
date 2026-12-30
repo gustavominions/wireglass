@@ -19,7 +19,10 @@ constexpr uint32_t kPcapMagicBeNs = 0x4D3CB2A1u;
 constexpr uint32_t kPcapngShbType = 0x0A0D0D0Au;
 constexpr uint32_t kPcapngIdbType = 0x00000001u;
 constexpr uint32_t kPcapngSpbType = 0x00000003u;
+constexpr uint32_t kPcapngNrbType = 0x00000004u;
+constexpr uint32_t kPcapngIsbType = 0x00000005u;
 constexpr uint32_t kPcapngEpbType = 0x00000006u;
+constexpr uint32_t kPcapngDsbType = 0x0000000Au;
 constexpr uint32_t kPcapngByteOrderMagic = 0x1A2B3C4Du;
 constexpr uint32_t kMaxRecordSize = 16u * 1024u * 1024u;
 
@@ -352,8 +355,84 @@ CaptureReadSummary read_pcapng(
 
             packet::dissect_packet(pkt);
             ++summary.packets_read;
+
+            size_t opt_pos = 20u + pad4(cap_len);
+            while (opt_pos + 4 <= payload_size) {
+                const uint16_t opt_code = read_u16(body.data() + opt_pos, big_endian);
+                const uint16_t opt_len = read_u16(body.data() + opt_pos + 2, big_endian);
+                opt_pos += 4;
+                if (opt_code == 0 || opt_pos + opt_len > payload_size) {
+                    break;
+                }
+                if (opt_code == 1 && opt_len > 0) {
+                    summary.packet_comments.emplace_back(
+                        pkt.id,
+                        std::string(reinterpret_cast<const char*>(body.data() + opt_pos), opt_len));
+                }
+                opt_pos += pad4(opt_len);
+            }
+
             if (on_packet && !on_packet(std::move(pkt))) {
                 break;
+            }
+        } else if (block_type == kPcapngNrbType) {
+            size_t pos = 0;
+            while (pos + 4 <= payload_size) {
+                const uint16_t rec_type = read_u16(body.data() + pos, big_endian);
+                const uint16_t rec_len = read_u16(body.data() + pos + 2, big_endian);
+                pos += 4;
+                if (rec_type == 0 || pos + rec_len > payload_size) {
+                    break;
+                }
+                if (rec_type == 1 && rec_len > 4) {
+                    const uint32_t ip4 = read_u32(body.data() + pos, true);
+                    const char* name_ptr = reinterpret_cast<const char*>(body.data() + pos + 4);
+                    const size_t max_name = rec_len - 4;
+                    size_t nlen = 0;
+                    while (nlen < max_name && name_ptr[nlen] != '\0') ++nlen;
+                    if (nlen > 0) {
+                        summary.name_records.push_back({packet::format_ipv4(ip4), std::string(name_ptr, nlen)});
+                    }
+                } else if (rec_type == 2 && rec_len > 16) {
+                    const std::string ip6 = packet::format_ipv6(std::span<const uint8_t>(body.data() + pos, 16));
+                    const char* name_ptr = reinterpret_cast<const char*>(body.data() + pos + 16);
+                    const size_t max_name = rec_len - 16;
+                    size_t nlen = 0;
+                    while (nlen < max_name && name_ptr[nlen] != '\0') ++nlen;
+                    if (nlen > 0) {
+                        summary.name_records.push_back({ip6, std::string(name_ptr, nlen)});
+                    }
+                }
+                pos += pad4(rec_len);
+            }
+        } else if (block_type == kPcapngIsbType && payload_size >= 12) {
+            CaptureInterfaceStats st;
+            st.interface_id = read_u32(body.data(), big_endian);
+            size_t opt_pos = 12;
+            while (opt_pos + 4 <= payload_size) {
+                const uint16_t opt_code = read_u16(body.data() + opt_pos, big_endian);
+                const uint16_t opt_len = read_u16(body.data() + opt_pos + 2, big_endian);
+                opt_pos += 4;
+                if (opt_code == 0 || opt_pos + opt_len > payload_size) {
+                    break;
+                }
+                if (opt_len == 8 && (opt_code == 4 || opt_code == 5)) {
+                    const uint64_t lo = read_u32(body.data() + opt_pos, big_endian);
+                    const uint64_t hi = read_u32(body.data() + opt_pos + 4, big_endian);
+                    const uint64_t val = big_endian ? ((lo << 32) | hi) : (lo | (hi << 32));
+                    if (opt_code == 4) st.received = val;
+                    else st.dropped = val;
+                }
+                opt_pos += pad4(opt_len);
+            }
+            summary.interface_stats.push_back(st);
+        } else if (block_type == kPcapngDsbType && payload_size >= 8) {
+            DecryptionSecretsBlock dsb;
+            dsb.secrets_type = read_u32(body.data(), big_endian);
+            const uint32_t slen = read_u32(body.data() + 4, big_endian);
+            if (8u + slen <= payload_size) {
+                dsb.data.assign(body.begin() + 8, body.begin() + 8 + slen);
+                summary.secret_blocks.push_back(std::move(dsb));
             }
         } else if (block_type == kPcapngSpbType && payload_size >= 4) {
             const uint32_t orig_len = read_u32(body.data(), big_endian);
@@ -575,6 +654,204 @@ CaptureWriteResult write_pcapng_file(
     }
     res.ok = true;
     return res;
+}
+
+bool IndexedCaptureFile::open(const std::filesystem::path& path, std::string& out_error) {
+    out_error.clear();
+    path_ = path;
+    index_.clear();
+    summary_ = {};
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        out_error = "unable to open capture file: " + path.string();
+        return false;
+    }
+
+    uint8_t magic_bytes[4];
+    if (!in.read(reinterpret_cast<char*>(magic_bytes), 4)) {
+        out_error = "empty capture file";
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    const uint32_t magic = read_u32(magic_bytes, false);
+
+    if (magic == kPcapMagicLeUs || magic == kPcapMagicBeUs ||
+        magic == kPcapMagicLeNs || magic == kPcapMagicBeNs) {
+        summary_.format = CaptureFileFormat::pcap;
+        uint8_t hdr[24];
+        if (!in.read(reinterpret_cast<char*>(hdr), 24)) {
+            out_error = "truncated pcap header";
+            return false;
+        }
+        const bool be = (magic == kPcapMagicBeUs || magic == kPcapMagicBeNs);
+        const bool ns = (magic == kPcapMagicLeNs || magic == kPcapMagicBeNs);
+        const packet::LinkType lt = to_link_type(read_u32(hdr + 20, be));
+
+        uint64_t next_id = 1;
+        uint8_t rh[16];
+        while (in.read(reinterpret_cast<char*>(rh), 16)) {
+            const uint32_t ts_s = read_u32(rh, be);
+            const uint32_t ts_sub = read_u32(rh + 4, be);
+            const uint32_t cap = read_u32(rh + 8, be);
+            const uint32_t orig = read_u32(rh + 12, be);
+            if (cap > kMaxRecordSize) {
+                out_error = "pcap record exceeds limit";
+                return false;
+            }
+            const auto data_pos = static_cast<uint64_t>(in.tellg());
+            in.seekg(static_cast<std::streamoff>(cap), std::ios::cur);
+            if (!in) {
+                summary_.truncated = true;
+                break;
+            }
+            index_.push_back({
+                next_id++,
+                data_pos,
+                cap,
+                orig,
+                0,
+                lt,
+                {ts_s, ns ? ts_sub : ts_sub * 1000u}});
+        }
+        summary_.packets_read = index_.size();
+        return true;
+    }
+
+    if (magic == kPcapngShbType) {
+        summary_.format = CaptureFileFormat::pcapng;
+        bool be = false;
+        bool seen_shb = false;
+        uint64_t next_id = 1;
+        uint8_t prefix[8];
+        while (in.read(reinterpret_cast<char*>(prefix), 8)) {
+            const auto block_start = static_cast<uint64_t>(in.tellg()) - 8;
+            uint32_t btype = read_u32(prefix, false);
+            if (btype == kPcapngShbType) {
+                uint8_t bom[4];
+                if (!in.read(reinterpret_cast<char*>(bom), 4)) break;
+                be = (read_u32(bom, true) == kPcapngByteOrderMagic);
+                const uint32_t blen = read_u32(prefix + 4, be);
+                if (blen < 28 || blen > kMaxRecordSize) break;
+                in.seekg(static_cast<std::streamoff>(block_start + blen), std::ios::beg);
+                seen_shb = true;
+                continue;
+            }
+            if (!seen_shb) break;
+            btype = read_u32(prefix, be);
+            const uint32_t blen = read_u32(prefix + 4, be);
+            if (blen < 12 || blen > kMaxRecordSize) break;
+
+            if (btype == kPcapngIdbType && blen >= 20) {
+                uint8_t idb[8];
+                if (!in.read(reinterpret_cast<char*>(idb), 8)) break;
+                CaptureInterfaceMetadata iface;
+                iface.id = static_cast<uint32_t>(summary_.interfaces.size());
+                iface.link_type = to_link_type(read_u16(idb, be));
+                iface.snap_length = read_u32(idb + 4, be);
+                summary_.interfaces.push_back(iface);
+            } else if (btype == kPcapngEpbType && blen >= 32) {
+                uint8_t epb[20];
+                if (!in.read(reinterpret_cast<char*>(epb), 20)) break;
+                const uint32_t iface_id = read_u32(epb, be);
+                const uint32_t tsh = read_u32(epb + 4, be);
+                const uint32_t tsl = read_u32(epb + 8, be);
+                const uint32_t cap = read_u32(epb + 12, be);
+                const uint32_t orig = read_u32(epb + 16, be);
+                const packet::LinkType lt = iface_id < summary_.interfaces.size()
+                                                ? summary_.interfaces[iface_id].link_type
+                                                : packet::LinkType::ethernet;
+                const uint8_t res_ts = iface_id < summary_.interfaces.size()
+                                           ? summary_.interfaces[iface_id].ts_resolution
+                                           : 6;
+                index_.push_back({
+                    next_id++,
+                    block_start + 28,
+                    cap,
+                    orig,
+                    iface_id,
+                    lt,
+                    decode_pcapng_ts((static_cast<uint64_t>(tsh) << 32) | tsl, res_ts)});
+            }
+            in.seekg(static_cast<std::streamoff>(block_start + blen), std::ios::beg);
+        }
+        summary_.packets_read = index_.size();
+        return true;
+    }
+
+    out_error = "unsupported capture format";
+    return false;
+}
+
+size_t IndexedCaptureFile::packet_count() const noexcept {
+    return index_.size();
+}
+
+bool IndexedCaptureFile::read_packet(size_t index, packet::Packet& out_packet, std::string& out_error) const {
+    out_error.clear();
+    if (index >= index_.size()) {
+        out_error = "packet index out of range";
+        return false;
+    }
+    const auto& entry = index_[index];
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) {
+        out_error = "unable to reopen capture file";
+        return false;
+    }
+    in.seekg(static_cast<std::streamoff>(entry.file_offset), std::ios::beg);
+    auto raw = std::make_shared<std::vector<uint8_t>>(entry.captured_length);
+    if (entry.captured_length > 0 &&
+        !in.read(reinterpret_cast<char*>(raw->data()), static_cast<std::streamsize>(entry.captured_length))) {
+        out_error = "truncated packet payload at indexed offset";
+        return false;
+    }
+    out_packet = {};
+    out_packet.id = entry.id;
+    out_packet.timestamp = entry.timestamp;
+    out_packet.interface_id = entry.interface_id;
+    out_packet.link_type = entry.link_type;
+    out_packet.captured_length = entry.captured_length;
+    out_packet.original_length = entry.original_length;
+    out_packet.truncated = entry.captured_length < entry.original_length;
+    out_packet.raw_bytes = std::move(raw);
+    packet::dissect_packet(out_packet);
+    return true;
+}
+
+std::vector<size_t> IndexedCaptureFile::search_bytes(std::span<const uint8_t> needle, size_t max_hits) const {
+    std::vector<size_t> hits;
+    if (needle.empty()) {
+        return hits;
+    }
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) {
+        return hits;
+    }
+    std::vector<uint8_t> buf;
+    for (size_t i = 0; i < index_.size() && hits.size() < max_hits; ++i) {
+        const auto& e = index_[i];
+        if (e.captured_length < needle.size()) continue;
+        buf.resize(e.captured_length);
+        in.seekg(static_cast<std::streamoff>(e.file_offset), std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(e.captured_length))) {
+            continue;
+        }
+        if (std::search(buf.begin(), buf.end(), needle.begin(), needle.end()) != buf.end()) {
+            hits.push_back(i);
+        }
+    }
+    return hits;
+}
+
+std::vector<size_t> IndexedCaptureFile::search_text(std::string_view needle, size_t max_hits) const {
+    return search_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(needle.data()), needle.size()),
+        max_hits);
+}
+
+const CaptureReadSummary& IndexedCaptureFile::summary() const noexcept {
+    return summary_;
 }
 
 }

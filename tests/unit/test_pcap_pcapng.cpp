@@ -79,6 +79,16 @@ int main() {
     WG_EXPECT(read_back_ng[1].timestamp.nanoseconds == 987654321);
     WG_EXPECT(read_back_ng[1].has_protocol("arp"));
 
+    IndexedCaptureFile idx;
+    std::string idx_err;
+    WG_EXPECT(idx.open(pcapng_path, idx_err));
+    WG_EXPECT(idx.packet_count() == 2);
+    Packet on_demand;
+    WG_EXPECT(idx.read_packet(1, on_demand, idx_err));
+    WG_EXPECT(on_demand.has_protocol("arp"));
+    const uint8_t needle[4] = {192, 168, 1, 10};
+    WG_EXPECT(idx.search_bytes(needle).size() == 2);
+
     {
         std::ofstream bad(bad_path, std::ios::binary | std::ios::trunc);
         bad << "not a capture file";

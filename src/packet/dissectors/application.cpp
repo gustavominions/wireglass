@@ -140,6 +140,47 @@ void dissect_dns(Packet& packet, size_t offset, size_t length) {
         cursor = next_pos + 4;
     }
 
+    const uint16_t max_answers = std::min<uint16_t>(ancount, 32);
+    for (uint16_t i = 0; i < max_answers && dns.status == DecodeStatus::ok; ++i) {
+        std::string rname;
+        size_t next_pos = cursor;
+        if (!decode_dns_name(msg, cursor, rname, next_pos) || next_pos + 10 > msg.size()) {
+            dns.status = DecodeStatus::malformed;
+            dns.diagnostic = "malformed dns answer";
+            break;
+        }
+        const uint16_t rtype = read_be16(msg, next_pos);
+        const uint32_t ttl = read_be32(msg, next_pos + 4);
+        const uint16_t rdlen = read_be16(msg, next_pos + 8);
+        const size_t rdata_off = next_pos + 10;
+        if (rdata_off + rdlen > msg.size()) {
+            dns.status = DecodeStatus::truncated;
+            dns.diagnostic = "truncated dns rdata";
+            break;
+        }
+
+        if (rtype == 1 && rdlen == 4) {
+            const std::string addr = format_ipv4(read_be32(msg, rdata_off));
+            dns.fields.push_back({"dns.a", "Answer A (" + rname + ")", addr, addr, {offset + rdata_off, 4}});
+        } else if (rtype == 28 && rdlen == 16) {
+            const std::string addr = format_ipv6(msg.subspan(rdata_off, 16));
+            dns.fields.push_back({"dns.aaaa", "Answer AAAA (" + rname + ")", addr, addr, {offset + rdata_off, 16}});
+        } else if (rtype == 5 || rtype == 2 || rtype == 12) {
+            size_t cname_cursor = rdata_off;
+            size_t cname_end = rdata_off;
+            std::string target;
+            if (decode_dns_name(msg, cname_cursor, target, cname_end)) {
+                dns.fields.push_back({"dns.cname", "Answer Name (" + rname + ")", target, target, {offset + rdata_off, rdlen}});
+            }
+        } else if (rtype == 16 && rdlen > 1) {
+            const size_t txt_len = std::min<size_t>(msg[rdata_off], rdlen - 1);
+            std::string txt(reinterpret_cast<const char*>(msg.data() + rdata_off + 1), txt_len);
+            dns.fields.push_back({"dns.txt", "Answer TXT (" + rname + ")", txt, txt, {offset + rdata_off + 1, txt_len}});
+        }
+        dns.fields.push_back({"dns.resp.ttl", "TTL", std::to_string(ttl), uint64_t{ttl}, {offset + next_pos + 4, 4}});
+        cursor = rdata_off + rdlen;
+    }
+
     dns.summary = (is_response ? "Standard query response " : "Standard query ") + std::string(txid_buf);
     if (!first_qname.empty()) {
         dns.summary += " " + first_qname;

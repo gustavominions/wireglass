@@ -54,9 +54,24 @@ CaptureStatistics compute_statistics(const std::vector<packet::Packet>& packets)
     std::unordered_map<std::string, size_t> conv_index;
     std::vector<ConvAcc> convs;
     std::unordered_map<std::string, uint32_t> last_tcp_seq;
+    std::unordered_map<std::string, std::pair<uint32_t, size_t>> dup_ack_tracker;
+    std::map<int64_t, TimeBucket> buckets;
 
     for (const auto& pkt : packets) {
         stats.total_bytes += pkt.captured_length;
+        auto& tb = buckets[pkt.timestamp.seconds];
+        tb.second = pkt.timestamp.seconds;
+        tb.packets += 1;
+        tb.bytes += pkt.captured_length;
+
+        if (const auto* qname = pkt.find_field("dns.qry.name")) {
+            if (const auto* a = pkt.find_field("dns.a")) {
+                stats.dns_resolutions[std::get<std::string>(a->value)] = std::get<std::string>(qname->value);
+            }
+            if (const auto* aaaa = pkt.find_field("dns.aaaa")) {
+                stats.dns_resolutions[std::get<std::string>(aaaa->value)] = std::get<std::string>(qname->value);
+            }
+        }
         if (pkt.truncated) {
             ++stats.truncated_packets;
             stats.diagnostics.push_back({pkt.id, DiagnosticKind::truncated_packet, "captured length smaller than wire length"});
@@ -83,21 +98,36 @@ CaptureStatistics compute_statistics(const std::vector<packet::Packet>& packets)
                 stats.diagnostics.push_back({pkt.id, DiagnosticKind::tcp_zero_window, "tcp zero window advertised"});
             }
             const auto* seq = pkt.find_field("tcp.seq");
+            const auto* ack = pkt.find_field("tcp.ack");
             const auto* len = pkt.find_field("tcp.len");
             const auto* sp = pkt.find_field("tcp.srcport");
             const auto* dp = pkt.find_field("tcp.dstport");
-            if (seq && len && sp && dp && std::get<uint64_t>(len->value) > 0) {
+            if (seq && ack && len && sp && dp) {
                 const std::string flow_dir =
                     pkt.source_endpoint + ":" + std::to_string(std::get<uint64_t>(sp->value)) + "->" +
                     pkt.destination_endpoint + ":" + std::to_string(std::get<uint64_t>(dp->value));
-                const uint32_t seq_num = static_cast<uint32_t>(std::get<uint64_t>(seq->value));
-                const auto it = last_tcp_seq.find(flow_dir);
-                if (it != last_tcp_seq.end() && static_cast<int32_t>(seq_num - it->second) < 0) {
-                    stats.diagnostics.push_back({pkt.id, DiagnosticKind::tcp_retransmission, "tcp segment sequence behind prior high-water mark"});
-                }
-                const uint32_t next_seq = seq_num + static_cast<uint32_t>(std::get<uint64_t>(len->value));
-                if (it == last_tcp_seq.end() || static_cast<int32_t>(next_seq - it->second) > 0) {
-                    last_tcp_seq[flow_dir] = next_seq;
+                const uint64_t payload_len = std::get<uint64_t>(len->value);
+                if (payload_len == 0 && (std::get<uint64_t>(flags->value) & 0x10u) != 0) {
+                    const uint32_t ack_num = static_cast<uint32_t>(std::get<uint64_t>(ack->value));
+                    auto& st = dup_ack_tracker[flow_dir];
+                    if (st.first == ack_num) {
+                        st.second += 1;
+                        if (st.second >= 2) {
+                            stats.diagnostics.push_back({pkt.id, DiagnosticKind::tcp_dup_ack, "duplicate tcp ack"});
+                        }
+                    } else {
+                        st = {ack_num, 1};
+                    }
+                } else if (payload_len > 0) {
+                    const uint32_t seq_num = static_cast<uint32_t>(std::get<uint64_t>(seq->value));
+                    const auto it = last_tcp_seq.find(flow_dir);
+                    if (it != last_tcp_seq.end() && static_cast<int32_t>(seq_num - it->second) < 0) {
+                        stats.diagnostics.push_back({pkt.id, DiagnosticKind::tcp_retransmission, "tcp segment sequence behind prior high-water mark"});
+                    }
+                    const uint32_t next_seq = seq_num + static_cast<uint32_t>(payload_len);
+                    if (it == last_tcp_seq.end() || static_cast<int32_t>(next_seq - it->second) > 0) {
+                        last_tcp_seq[flow_dir] = next_seq;
+                    }
                 }
             }
         }
@@ -143,6 +173,9 @@ CaptureStatistics compute_statistics(const std::vector<packet::Packet>& packets)
     for (auto& acc : convs) {
         acc.stat.duration_seconds = acc.last_ts.diff_seconds(acc.first_ts);
         stats.conversations.push_back(std::move(acc.stat));
+    }
+    for (const auto& [sec, tb] : buckets) {
+        stats.rate_series.push_back(tb);
     }
 
     return stats;

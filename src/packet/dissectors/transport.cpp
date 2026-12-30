@@ -106,6 +106,41 @@ void dissect_tcp(Packet& packet, size_t offset, size_t payload_limit) {
     tcp.fields.push_back({"tcp.checksum", "Checksum", format_hex16(checksum), uint64_t{checksum}, {offset + 16, 2}});
     tcp.fields.push_back({"tcp.len", "Payload Length", std::to_string(app_len), uint64_t{app_len}, {app_offset, app_len}});
 
+    if (data_offset > 20) {
+        size_t opt_pos = offset + 20;
+        const size_t opt_end = offset + data_offset;
+        while (opt_pos < opt_end) {
+            const uint8_t kind = buf[opt_pos];
+            if (kind == 0) {
+                break;
+            }
+            if (kind == 1) {
+                ++opt_pos;
+                continue;
+            }
+            if (opt_pos + 1 >= opt_end) {
+                break;
+            }
+            const uint8_t olen = buf[opt_pos + 1];
+            if (olen < 2 || opt_pos + olen > opt_end) {
+                break;
+            }
+            if (kind == 2 && olen == 4) {
+                const uint16_t mss = read_be16(buf, opt_pos + 2);
+                tcp.fields.push_back({"tcp.options.mss", "MSS", std::to_string(mss), uint64_t{mss}, {opt_pos, 4}});
+            } else if (kind == 3 && olen == 3) {
+                const uint8_t wscale = buf[opt_pos + 2];
+                tcp.fields.push_back({"tcp.options.wscale", "Window Scale", std::to_string(wscale), uint64_t{wscale}, {opt_pos, 3}});
+            } else if (kind == 4 && olen == 2) {
+                tcp.fields.push_back({"tcp.options.sack_perm", "SACK Permitted", "true", true, {opt_pos, 2}});
+            } else if (kind == 8 && olen == 10) {
+                const uint32_t tsval = read_be32(buf, opt_pos + 2);
+                tcp.fields.push_back({"tcp.options.tsval", "Timestamp Value", std::to_string(tsval), uint64_t{tsval}, {opt_pos + 2, 4}});
+            }
+            opt_pos += olen;
+        }
+    }
+
     tcp.summary = std::to_string(src_port) + " -> " + std::to_string(dst_port) +
                   " [" + flag_str + "] Seq=" + std::to_string(seq) +
                   " Ack=" + std::to_string(ack) + " Win=" + std::to_string(window) +
@@ -120,10 +155,27 @@ void dissect_tcp(Packet& packet, size_t offset, size_t payload_limit) {
     }
 
     const auto payload = buf.subspan(app_offset, app_len);
-    if (looks_like_http(payload)) {
+    const std::string_view psv(reinterpret_cast<const char*>(payload.data()), std::min<size_t>(payload.size(), 24));
+    if (psv.starts_with("PRI * HTTP/2.0\r\n")) {
+        dissect_http2(packet, app_offset, app_len);
+    } else if (looks_like_http(payload)) {
         dissect_http(packet, app_offset, app_len);
     } else if (looks_like_tls(payload)) {
         dissect_tls(packet, app_offset, app_len);
+    } else if (psv.starts_with("SSH-") || src_port == 22 || dst_port == 22) {
+        dissect_ssh(packet, app_offset, app_len);
+    } else if (app_len >= 68 && payload[4] == 0xFE && payload[5] == 'S' && payload[6] == 'M' && payload[7] == 'B') {
+        dissect_smb2(packet, app_offset + 4, app_len - 4);
+    } else if (app_len >= 64 && payload[0] == 0xFE && payload[1] == 'S' && payload[2] == 'M' && payload[3] == 'B') {
+        dissect_smb2(packet, app_offset, app_len);
+    } else if (src_port == 25 || dst_port == 25 || src_port == 587 || dst_port == 587) {
+        dissect_text_protocol(packet, app_offset, app_len, "smtp", "Simple Mail Transfer Protocol");
+    } else if (src_port == 110 || dst_port == 110) {
+        dissect_text_protocol(packet, app_offset, app_len, "pop3", "Post Office Protocol 3");
+    } else if (src_port == 143 || dst_port == 143) {
+        dissect_text_protocol(packet, app_offset, app_len, "imap", "Internet Message Access Protocol");
+    } else if (src_port == 21 || dst_port == 21) {
+        dissect_text_protocol(packet, app_offset, app_len, "ftp", "File Transfer Protocol");
     } else if ((src_port == 53 || dst_port == 53) && app_len > 2) {
         const uint16_t dns_len = read_be16(buf, app_offset);
         if (dns_len > 0 && static_cast<size_t>(dns_len) + 2 <= app_len) {
@@ -187,6 +239,16 @@ void dissect_udp(Packet& packet, size_t offset, size_t payload_limit) {
         dissect_dns(packet, app_offset, app_len);
     } else if (src_port == 67 || dst_port == 67 || src_port == 68 || dst_port == 68) {
         dissect_dhcp(packet, app_offset, app_len);
+    } else if (src_port == 546 || dst_port == 546 || src_port == 547 || dst_port == 547) {
+        dissect_dhcpv6(packet, app_offset, app_len);
+    } else if (src_port == 123 || dst_port == 123) {
+        dissect_ntp(packet, app_offset, app_len);
+    } else if (src_port == 161 || dst_port == 161 || src_port == 162 || dst_port == 162) {
+        dissect_snmp(packet, app_offset, app_len);
+    } else if (src_port == 1900 || dst_port == 1900) {
+        dissect_text_protocol(packet, app_offset, app_len, "ssdp", "Simple Service Discovery Protocol");
+    } else if ((src_port == 443 || dst_port == 443) && app_len >= 7) {
+        dissect_quic(packet, app_offset, app_len);
     }
 }
 

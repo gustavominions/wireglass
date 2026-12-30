@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <regex>
 #include <vector>
 
 namespace wireglass::filter {
@@ -15,6 +16,9 @@ enum class TokenKind {
     string_lit,
     lparen,
     rparen,
+    lbrace,
+    rbrace,
+    comma,
     op_and,
     op_or,
     op_not,
@@ -24,7 +28,9 @@ enum class TokenKind {
     op_le,
     op_gt,
     op_ge,
-    op_contains
+    op_contains,
+    op_matches,
+    op_in
 };
 
 struct Token {
@@ -52,6 +58,18 @@ bool tokenize(std::string_view input, std::vector<Token>& tokens, FilterError& e
             ++i;
         } else if (c == ')') {
             tokens.push_back({TokenKind::rparen, ")", start});
+            ++i;
+        } else if (c == '{') {
+            tokens.push_back({TokenKind::lbrace, "{", start});
+            ++i;
+        } else if (c == '}') {
+            tokens.push_back({TokenKind::rbrace, "}", start});
+            ++i;
+        } else if (c == ',') {
+            tokens.push_back({TokenKind::comma, ",", start});
+            ++i;
+        } else if (c == '~') {
+            tokens.push_back({TokenKind::op_matches, "~", start});
             ++i;
         } else if (c == '&' && i + 1 < input.size() && input[i + 1] == '&') {
             tokens.push_back({TokenKind::op_and, "&&", start});
@@ -104,7 +122,7 @@ bool tokenize(std::string_view input, std::vector<Token>& tokens, FilterError& e
         } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == ':') {
             while (i < input.size() &&
                    (std::isalnum(static_cast<unsigned char>(input[i])) ||
-                    input[i] == '.' || input[i] == '_' || input[i] == ':' || input[i] == '-')) {
+                    input[i] == '.' || input[i] == '_' || input[i] == ':' || input[i] == '-' || input[i] == '/')) {
                 ++i;
             }
             std::string word(input.substr(start, i - start));
@@ -116,6 +134,10 @@ bool tokenize(std::string_view input, std::vector<Token>& tokens, FilterError& e
                 tokens.push_back({TokenKind::op_not, std::move(word), start});
             } else if (word == "contains") {
                 tokens.push_back({TokenKind::op_contains, std::move(word), start});
+            } else if (word == "matches") {
+                tokens.push_back({TokenKind::op_matches, std::move(word), start});
+            } else if (word == "in") {
+                tokens.push_back({TokenKind::op_in, std::move(word), start});
             } else {
                 bool all_digits = !word.empty();
                 for (char ch : word) {
@@ -144,7 +166,8 @@ struct DisplayFilter::Node {
         logical_or,
         logical_not,
         presence,
-        comparison
+        comparison,
+        membership
     };
 
     Kind kind = Kind::presence;
@@ -153,11 +176,19 @@ struct DisplayFilter::Node {
     std::string rhs_text;
     bool rhs_is_int = false;
     uint64_t rhs_uint = 0;
+    bool has_cidr = false;
+    uint32_t cidr_net = 0;
+    uint32_t cidr_mask = 0;
+    bool has_regex = false;
+    std::regex compiled_regex;
+    std::vector<std::string> set_values;
     std::unique_ptr<Node> left;
     std::unique_ptr<Node> right;
 };
 
 namespace {
+
+bool parse_ipv4_cidr(std::string_view text, uint32_t& out_net, uint32_t& out_mask) noexcept;
 
 class Parser {
 public:
@@ -275,10 +306,42 @@ private:
 
         const Token lhs = advance();
         const TokenKind next = peek().kind;
+        if (next == TokenKind::op_in) {
+            advance();
+            if (peek().kind != TokenKind::lbrace) {
+                err_ = {peek().offset, "expected '{' after 'in'"};
+                return nullptr;
+            }
+            advance();
+            auto node = std::make_unique<DisplayFilter::Node>();
+            node->kind = DisplayFilter::Node::Kind::membership;
+            node->field = lhs.text;
+            while (peek().kind != TokenKind::rbrace && peek().kind != TokenKind::eof) {
+                const Token val = peek();
+                if (val.kind != TokenKind::integer && val.kind != TokenKind::string_lit &&
+                    val.kind != TokenKind::identifier) {
+                    err_ = {val.offset, "expected literal inside membership set"};
+                    return nullptr;
+                }
+                advance();
+                node->set_values.push_back(val.text);
+                if (peek().kind == TokenKind::comma) {
+                    advance();
+                } else {
+                    break;
+                }
+            }
+            if (peek().kind != TokenKind::rbrace) {
+                err_ = {peek().offset, "expected '}' to close membership set"};
+                return nullptr;
+            }
+            advance();
+            return node;
+        }
         if (next == TokenKind::op_eq || next == TokenKind::op_ne ||
             next == TokenKind::op_lt || next == TokenKind::op_le ||
             next == TokenKind::op_gt || next == TokenKind::op_ge ||
-            next == TokenKind::op_contains) {
+            next == TokenKind::op_contains || next == TokenKind::op_matches) {
             advance();
             const Token rhs = peek();
             if (rhs.kind != TokenKind::integer &&
@@ -302,6 +365,19 @@ private:
                     node->rhs_uint = parsed;
                 }
             }
+            if ((next == TokenKind::op_eq || next == TokenKind::op_ne) &&
+                parse_ipv4_cidr(rhs.text, node->cidr_net, node->cidr_mask)) {
+                node->has_cidr = true;
+            }
+            if (next == TokenKind::op_matches) {
+                try {
+                    node->compiled_regex = std::regex(rhs.text);
+                    node->has_regex = true;
+                } catch (const std::regex_error& e) {
+                    err_ = {rhs.offset, std::string("invalid regex: ") + e.what()};
+                    return nullptr;
+                }
+            }
             return node;
         }
 
@@ -315,6 +391,50 @@ private:
     FilterError& err_;
     size_t pos_ = 0;
 };
+
+bool parse_ipv4_addr(std::string_view text, uint32_t& out) noexcept {
+    uint32_t acc = 0;
+    int parts = 0;
+    size_t pos = 0;
+    while (pos < text.size() && parts < 4) {
+        size_t dot = text.find('.', pos);
+        if (dot == std::string_view::npos) dot = text.size();
+        const std::string_view seg = text.substr(pos, dot - pos);
+        uint32_t val = 0;
+        const auto [ptr, ec] = std::from_chars(seg.data(), seg.data() + seg.size(), val);
+        if (ec != std::errc{} || ptr != seg.data() + seg.size() || val > 255) {
+            return false;
+        }
+        acc = (acc << 8) | val;
+        ++parts;
+        pos = dot + 1;
+    }
+    if (parts != 4 || pos <= text.size()) {
+        return false;
+    }
+    out = acc;
+    return true;
+}
+
+bool parse_ipv4_cidr(std::string_view text, uint32_t& out_net, uint32_t& out_mask) noexcept {
+    const size_t slash = text.find('/');
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    uint32_t ip = 0;
+    if (!parse_ipv4_addr(text.substr(0, slash), ip)) {
+        return false;
+    }
+    const std::string_view pfx = text.substr(slash + 1);
+    uint32_t bits = 0;
+    const auto [ptr, ec] = std::from_chars(pfx.data(), pfx.data() + pfx.size(), bits);
+    if (ec != std::errc{} || ptr != pfx.data() + pfx.size() || bits > 32) {
+        return false;
+    }
+    out_mask = bits == 0 ? 0u : (0xFFFFFFFFu << (32 - bits));
+    out_net = ip & out_mask;
+    return true;
+}
 
 bool compare_u64(uint64_t lhs, TokenKind op, uint64_t rhs) noexcept {
     switch (op) {
@@ -341,20 +461,75 @@ bool compare_str(std::string_view lhs, TokenKind op, std::string_view rhs) noexc
     }
 }
 
-bool eval_node(const DisplayFilter::Node& node, const packet::Packet& pkt) noexcept {
+bool match_cidr_string(std::string_view addr_str, uint32_t net, uint32_t mask, TokenKind op) noexcept {
+    uint32_t ip = 0;
+    if (!parse_ipv4_addr(addr_str, ip)) {
+        return false;
+    }
+    const bool in_net = (ip & mask) == net;
+    return op == TokenKind::op_eq ? in_net : !in_net;
+}
+
+bool eval_node(
+    const DisplayFilter::Node& node,
+    const packet::Packet& pkt,
+    const packet::PacketAnnotation* ann) noexcept {
     switch (node.kind) {
     case DisplayFilter::Node::Kind::logical_and:
-        return eval_node(*node.left, pkt) && eval_node(*node.right, pkt);
+        return eval_node(*node.left, pkt, ann) && eval_node(*node.right, pkt, ann);
     case DisplayFilter::Node::Kind::logical_or:
-        return eval_node(*node.left, pkt) || eval_node(*node.right, pkt);
+        return eval_node(*node.left, pkt, ann) || eval_node(*node.right, pkt, ann);
     case DisplayFilter::Node::Kind::logical_not:
-        return !eval_node(*node.left, pkt);
+        return !eval_node(*node.left, pkt, ann);
     case DisplayFilter::Node::Kind::presence:
         if (node.field == "frame.len" || node.field == "frame.number") {
             return true;
         }
+        if (node.field == "frame.marked") {
+            return ann != nullptr && ann->marked;
+        }
+        if (node.field == "frame.comment") {
+            return ann != nullptr && !ann->comment.empty();
+        }
         return pkt.has_protocol(node.field) || pkt.find_field(node.field) != nullptr;
+    case DisplayFilter::Node::Kind::membership: {
+        std::vector<std::string> candidates;
+        if (node.field == "tcp.port") {
+            if (const auto* f = pkt.find_field("tcp.srcport")) candidates.push_back(f->display_value);
+            if (const auto* f = pkt.find_field("tcp.dstport")) candidates.push_back(f->display_value);
+        } else if (node.field == "udp.port") {
+            if (const auto* f = pkt.find_field("udp.srcport")) candidates.push_back(f->display_value);
+            if (const auto* f = pkt.find_field("udp.dstport")) candidates.push_back(f->display_value);
+        } else if (node.field == "ip.addr") {
+            candidates.push_back(pkt.source_endpoint);
+            candidates.push_back(pkt.destination_endpoint);
+        } else if (const auto* f = pkt.find_field(node.field)) {
+            if (std::holds_alternative<std::string>(f->value)) {
+                candidates.push_back(std::get<std::string>(f->value));
+            } else {
+                candidates.push_back(f->display_value);
+            }
+        }
+        for (const auto& c : candidates) {
+            for (const auto& v : node.set_values) {
+                if (c == v) return true;
+            }
+        }
+        return false;
+    }
     case DisplayFilter::Node::Kind::comparison: {
+        if (node.field == "frame.marked") {
+            const bool lhs = ann != nullptr && ann->marked;
+            const bool rhs = (node.rhs_text == "true" || node.rhs_text == "1");
+            return node.op == TokenKind::op_eq ? (lhs == rhs) : (lhs != rhs);
+        }
+        if (node.field == "frame.comment") {
+            const std::string_view lhs = ann ? std::string_view(ann->comment) : std::string_view{};
+            if (node.op == TokenKind::op_matches && node.has_regex) {
+                return std::regex_search(lhs.begin(), lhs.end(), node.compiled_regex);
+            }
+            return compare_str(lhs, node.op, node.rhs_text);
+        }
         if (node.field == "frame.len" && node.rhs_is_int) {
             return compare_u64(pkt.captured_length, node.op, node.rhs_uint);
         }
@@ -362,6 +537,10 @@ bool eval_node(const DisplayFilter::Node& node, const packet::Packet& pkt) noexc
             return compare_u64(pkt.id, node.op, node.rhs_uint);
         }
         if (node.field == "ip.addr") {
+            if (node.has_cidr) {
+                return match_cidr_string(pkt.source_endpoint, node.cidr_net, node.cidr_mask, node.op) ||
+                       match_cidr_string(pkt.destination_endpoint, node.cidr_net, node.cidr_mask, node.op);
+            }
             return compare_str(pkt.source_endpoint, node.op, node.rhs_text) ||
                    compare_str(pkt.destination_endpoint, node.op, node.rhs_text);
         }
@@ -393,6 +572,15 @@ bool eval_node(const DisplayFilter::Node& node, const packet::Packet& pkt) noexc
         const auto* field = pkt.find_field(node.field);
         if (!field) {
             return false;
+        }
+        if (node.has_cidr && std::holds_alternative<std::string>(field->value)) {
+            return match_cidr_string(std::get<std::string>(field->value), node.cidr_net, node.cidr_mask, node.op);
+        }
+        if (node.op == TokenKind::op_matches && node.has_regex) {
+            const std::string& target = std::holds_alternative<std::string>(field->value)
+                                            ? std::get<std::string>(field->value)
+                                            : field->display_value;
+            return std::regex_search(target, node.compiled_regex);
         }
         if (node.op == TokenKind::op_contains) {
             if (std::holds_alternative<std::string>(field->value)) {
@@ -430,11 +618,13 @@ bool DisplayFilter::empty() const noexcept {
     return root_ == nullptr;
 }
 
-bool DisplayFilter::matches(const packet::Packet& packet) const noexcept {
+bool DisplayFilter::matches(
+    const packet::Packet& packet,
+    const packet::PacketAnnotation* annotation) const noexcept {
     if (!root_) {
         return true;
     }
-    return eval_node(*root_, packet);
+    return eval_node(*root_, packet, annotation);
 }
 
 bool DisplayFilter::compile(std::string_view expression, DisplayFilter& out_filter, FilterError& out_error) {

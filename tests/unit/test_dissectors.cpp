@@ -195,6 +195,36 @@ void test_tls_client_hello_sni() {
     WG_EXPECT(sni_field != nullptr && std::get<std::string>(sni_field->value) == "secure.local");
 }
 
+void test_extended_dissectors() {
+    const std::string h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    std::vector<uint8_t> h2(h2_preface.begin(), h2_preface.end());
+    h2.insert(h2.end(), {0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00});
+    auto h2_pkt = make_packet(build_eth_ipv4_tcp(h2));
+    WG_EXPECT(h2_pkt.has_protocol("http2"));
+
+    const std::string ssh_banner = "SSH-2.0-OpenSSH_9.6\r\n";
+    auto ssh_pkt = make_packet(build_eth_ipv4_tcp(std::vector<uint8_t>(ssh_banner.begin(), ssh_banner.end())));
+    WG_EXPECT(ssh_pkt.has_protocol("ssh"));
+    WG_EXPECT(ssh_pkt.find_field("ssh.protocol") != nullptr);
+
+    std::vector<uint8_t> smb(64, 0);
+    smb[0] = 0xFE; smb[1] = 'S'; smb[2] = 'M'; smb[3] = 'B';
+    smb[12] = 0x00; smb[13] = 0x00;
+    auto smb_pkt = make_packet(build_eth_ipv4_tcp(smb));
+    WG_EXPECT(smb_pkt.has_protocol("smb2"));
+
+    std::vector<uint8_t> lldp = {
+        0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e,
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x88, 0xcc,
+        0x0a, 0x04, 's', 'w', '0', '1',
+        0x00, 0x00};
+    auto lldp_pkt = make_packet(lldp);
+    WG_EXPECT(lldp_pkt.has_protocol("lldp"));
+    const auto* sys_name = lldp_pkt.find_field("lldp.system_name");
+    WG_EXPECT(sys_name != nullptr && std::get<std::string>(sys_name->value) == "sw01");
+}
+
 }
 
 int main() {
@@ -203,5 +233,6 @@ int main() {
     test_vlan_and_arp();
     test_dns_valid_and_pointer_loop();
     test_tls_client_hello_sni();
+    test_extended_dissectors();
     return wireglass::test::finish();
 }

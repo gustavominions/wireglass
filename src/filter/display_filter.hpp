@@ -24,7 +24,7 @@ public:
     DisplayFilter& operator=(DisplayFilter&&) noexcept;
 
     bool empty() const noexcept;
-    bool matches(const packet::Packet& packet) const noexcept;
+    bool matches(const packet::Packet& packet, const packet::PacketAnnotation* annotation = nullptr) const noexcept;
 
     static bool compile(std::string_view expression, DisplayFilter& out_filter, FilterError& out_error);
 

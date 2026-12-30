@@ -86,6 +86,14 @@ int main() {
     WG_EXPECT(!filter::DisplayFilter::compile("tcp and (tcp.port ==", flt, err));
     WG_EXPECT(!err.message.empty());
 
+    WG_EXPECT(filter::DisplayFilter::compile("ipv4.src == 10.0.0.0/24 and tcp.port in {80, 443}", flt, err));
+    WG_EXPECT(flt.matches(packets[0]));
+
+    packet::PacketAnnotation ann{true, "suspicious retransmit"};
+    WG_EXPECT(filter::DisplayFilter::compile("frame.marked and frame.comment ~ \"retrans.*\"", flt, err));
+    WG_EXPECT(flt.matches(packets[0], &ann));
+    WG_EXPECT(!flt.matches(packets[0], nullptr));
+
     const auto flows = flow::reconstruct_flows(packets);
     WG_EXPECT(flows.tcp_streams.size() == 1);
     const auto& st = flows.tcp_streams[0];
