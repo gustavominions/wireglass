@@ -25,6 +25,8 @@ add_library(wireglass_core STATIC
     storage/project_file.cpp
     storage/profiles.cpp
     extension/extension_api.cpp
+    automation/automation_engine.cpp
+    mcp/mcp_server.cpp
 )
 
 target_include_directories(wireglass_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -52,6 +54,11 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(wireglass_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
+
+add_executable(wireglass_mcp
+    app/main_mcp.cpp
+)
+target_link_libraries(wireglass_mcp PRIVATE wireglass_core wireglass_warnings)
 
 if(WIREGLASS_BUILD_UI AND WIN32)
     if(MSVC)

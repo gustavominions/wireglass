@@ -44,6 +44,12 @@ target_include_directories(test_fixtures PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(test_fixtures PRIVATE WIREGLASS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME fixtures COMMAND test_fixtures)
 
+add_executable(test_mcp_automation unit/test_mcp_automation.cpp)
+target_link_libraries(test_mcp_automation PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_mcp_automation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_mcp_automation PRIVATE WIREGLASS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME mcp_automation COMMAND test_mcp_automation)
+
 add_test(
     NAME repo_no_markdown
     COMMAND ${CMAKE_COMMAND} -DREPO_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_SOURCE_DIR}/cmake/check_no_markdown.cmake

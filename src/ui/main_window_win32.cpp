@@ -2,11 +2,13 @@
 
 #include "analysis/statistics.hpp"
 #include "analysis/traffic_organizer.hpp"
+#include "automation/automation_engine.hpp"
 #include "capture/live_capture.hpp"
 #include "capture/pcap_file.hpp"
 #include "filter/display_filter.hpp"
 #include "flow/stream_reassembly.hpp"
 #include "http/http_message.hpp"
+#include "mcp/mcp_server.hpp"
 #include "packet/packet.hpp"
 #include "proxy/http_proxy.hpp"
 #include "storage/profiles.hpp"
@@ -29,6 +31,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -120,6 +123,15 @@ enum CommandId : int {
     kCtrlCmpLeft = 2266,
     kCtrlCmpRight = 2267,
     kCtrlCmpOut = 2268,
+
+    kCtrlMcpHost = 2280,
+    kCtrlMcpPort = 2281,
+    kCtrlMcpToggle = 2282,
+    kCtrlMcpCopy = 2283,
+    kCtrlAutoRun = 2284,
+    kCtrlAutoToggle = 2285,
+    kCtrlAutoList = 2286,
+    kCtrlAutoLog = 2287,
 
     // Bottom Activity Tabs
     kCtrlBotTab = 2300,
@@ -392,6 +404,16 @@ struct AppState {
     HWND cmp_right = nullptr;
     HWND cmp_out = nullptr;
 
+    HWND lbl_mcp = nullptr;
+    HWND mcp_host = nullptr;
+    HWND mcp_port = nullptr;
+    HWND mcp_toggle = nullptr;
+    HWND mcp_copy = nullptr;
+    HWND auto_run = nullptr;
+    HWND auto_toggle = nullptr;
+    HWND auto_list = nullptr;
+    HWND auto_log = nullptr;
+
     // Bottom Activity Tabs
     HWND bot_tab = nullptr;
     int bot_active = 0;
@@ -460,6 +482,8 @@ struct AppState {
     tls::TlsKeyLog keylog;
     proxy::HttpProxy http_proxy;
     proxy::Scope active_scope;
+    mcp::McpServer mcp_server;
+    std::vector<tools::ScannerFinding> auto_findings;
     std::vector<http::HttpExchange> proxy_snapshot;
     std::vector<http::WsMessageRecord> ws_snapshot;
     uint64_t active_intercept_id = 0;
@@ -828,6 +852,35 @@ struct AppState {
         SetWindowTextA(stats_chart, to_crlf(out.str()).c_str());
     }
 
+    void refresh_automations_tab() {
+        ListView_DeleteAllItems(auto_list);
+        const auto rules = mcp_server.automations().rules();
+        for (size_t i = 0; i < rules.size(); ++i) {
+            const auto& r = rules[i];
+            const std::string runs = std::to_string(r.run_count);
+            LVITEMA item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = static_cast<int>(i);
+            item.pszText = const_cast<char*>(r.name.c_str());
+            ListView_InsertItem(auto_list, &item);
+            ListView_SetItemText(auto_list, static_cast<int>(i), 1, const_cast<char*>(automation::trigger_kind_name(r.trigger)));
+            ListView_SetItemText(auto_list, static_cast<int>(i), 2, const_cast<char*>(r.condition.c_str()));
+            ListView_SetItemText(auto_list, static_cast<int>(i), 3, const_cast<char*>(automation::action_kind_name(r.action)));
+            ListView_SetItemText(auto_list, static_cast<int>(i), 4, const_cast<char*>(r.enabled ? "yes" : "no"));
+            ListView_SetItemText(auto_list, static_cast<int>(i), 5, const_cast<char*>(runs.c_str()));
+        }
+
+        std::ostringstream log_out;
+        log_out << "MCP HTTP Server: " << (mcp_server.http_running() ? ("RUNNING on port " + std::to_string(mcp_server.http_port())) : "stopped") << "\n"
+                << "MCP Stdio Binary: wireglass_mcp.exe (click 'Copy MCP Config' for Claude/Cursor/Antigravity)\n\n"
+                << "=== Automation Execution Log ===\n";
+        for (const auto& entry : mcp_server.automations().logs()) {
+            log_out << "[" << entry.timestamp_sec << "] " << (entry.ok ? "OK " : "ERR ")
+                    << entry.rule_name << ": " << entry.detail << "\n";
+        }
+        SetWindowTextA(auto_log, to_crlf(log_out.str()).c_str());
+    }
+
     void update_visibility() {
         auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); };
 
@@ -850,6 +903,10 @@ struct AppState {
         const bool t4 = (top_active == 4);
         show(dec_op, t4); show(dec_apply, t4); show(dec_in, t4); show(dec_out, t4);
         show(cmp_lines, t4); show(cmp_bytes, t4); show(cmp_left, t4); show(cmp_right, t4); show(cmp_out, t4);
+
+        const bool t5 = (top_active == 5);
+        show(lbl_mcp, t5); show(mcp_host, t5); show(mcp_port, t5); show(mcp_toggle, t5); show(mcp_copy, t5);
+        show(auto_run, t5); show(auto_toggle, t5); show(auto_list, t5); show(auto_log, t5);
 
         const bool b0 = (bot_active == 0);
         show(lbl_filter, b0); show(filter_edit, b0); show(filter_apply, b0); show(filter_clear, b0);
@@ -983,6 +1040,17 @@ struct AppState {
         MoveWindow(cmp_right, cx + cw / 2 + 2, ty + 30, cw - cw / 2 - 2, dh - 2, TRUE);
         MoveWindow(cmp_out, cx, ty + 32 + dh, cw, std::max(30, th - 32 - dh), TRUE);
 
+        // Top Tab 5: MCP & Automations
+        MoveWindow(lbl_mcp, rx, ty, 66, 24, TRUE);
+        MoveWindow(mcp_host, rx + 68, ty, 100, 24, TRUE);
+        MoveWindow(mcp_port, rx + 174, ty, 56, 24, TRUE);
+        MoveWindow(mcp_toggle, rx + 236, ty, 118, 24, TRUE);
+        MoveWindow(mcp_copy, rx + 360, ty, 114, 24, TRUE);
+        MoveWindow(auto_run, rx + 482, ty, 98, 24, TRUE);
+        MoveWindow(auto_toggle, rx + 586, ty, 104, 24, TRUE);
+        MoveWindow(auto_list, rx, ty + 30, rw / 2 - 4, std::max(40, th - 30), TRUE);
+        MoveWindow(auto_log, rx + rw / 2 + 4, ty + 30, rw - (rw / 2 + 4), std::max(40, th - 30), TRUE);
+
         // Bottom Pane Tab Bar (28px tall strip ONLY)
         MoveWindow(bot_tab, rx, bot_y, rw, tab_h, TRUE);
         const int by = bot_y + tab_h + 4;
@@ -1025,6 +1093,7 @@ struct AppState {
         ListView_SetColumnWidth(ws_list, 5, LVSCW_AUTOSIZE_USEHEADER);
         ListView_SetColumnWidth(stats_list, 5, LVSCW_AUTOSIZE_USEHEADER);
         ListView_SetColumnWidth(int_results, 3, LVSCW_AUTOSIZE_USEHEADER);
+        ListView_SetColumnWidth(auto_list, 5, LVSCW_AUTOSIZE_USEHEADER);
     }
 };
 
@@ -1287,6 +1356,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND h = CreateWindowExA(0, WC_TABCONTROLA, "", WS_CHILD | WS_VISIBLE | TCS_TABS,
                                      0, 0, 100, 28, hwnd, reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), cs->hInstance, nullptr);
             SendMessageA(h, WM_SETFONT, reinterpret_cast<WPARAM>(state->ui_font), TRUE);
+            TabCtrl_SetPadding(h, 12, 4);
             for (int i = 0; i < count; ++i) {
                 TCITEMA ti{};
                 ti.mask = TCIF_TEXT;
@@ -1340,8 +1410,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         // Top Workspace Tabs
-        const char* top_names[] = {"Packet Inspector", "HTTP Inspector", "Repeater", "Intruder", "Decoder & Comparer"};
-        state->top_tab = make_tab(kCtrlTopTab, top_names, 5);
+        const char* top_names[] = {"Packet Inspector", "HTTP Inspector", "Repeater", "Intruder", "Decoder & Comparer", "MCP & Automations"};
+        state->top_tab = make_tab(kCtrlTopTab, top_names, 6);
 
         state->lbl_tree = state->make_label(cs->hInstance, "Protocol Details (click a field to inspect its bytes)", true);
         state->detail_tree = make_tv(kCtrlDetailTree);
@@ -1398,6 +1468,23 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         state->cmp_left = make_edit(kCtrlCmpLeft, "", ES_MULTILINE | WS_VSCROLL | WS_HSCROLL, true);
         state->cmp_right = make_edit(kCtrlCmpRight, "", ES_MULTILINE | WS_VSCROLL | WS_HSCROLL, true);
         state->cmp_out = make_edit(kCtrlCmpOut, "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL, true);
+
+        state->lbl_mcp = state->make_label(cs->hInstance, "MCP HTTP:");
+        state->mcp_host = make_edit(kCtrlMcpHost, "127.0.0.1", ES_AUTOHSCROLL);
+        state->mcp_port = make_edit(kCtrlMcpPort, "9091", ES_AUTOHSCROLL);
+        state->mcp_toggle = make_btn(kCtrlMcpToggle, "Start MCP Server");
+        state->mcp_copy = make_btn(kCtrlMcpCopy, "Copy MCP Config");
+        state->auto_run = make_btn(kCtrlAutoRun, "Run Rule Now");
+        state->auto_toggle = make_btn(kCtrlAutoToggle, "Enable / Disable");
+        state->auto_list = make_lv(kCtrlAutoList);
+        add_lv_column(state->auto_list, 0, "Rule", 175);
+        add_lv_column(state->auto_list, 1, "Trigger", 95);
+        add_lv_column(state->auto_list, 2, "Condition", 110);
+        add_lv_column(state->auto_list, 3, "Action", 110);
+        add_lv_column(state->auto_list, 4, "Enabled", 58);
+        add_lv_column(state->auto_list, 5, "Runs", 50);
+        state->auto_log = make_edit(kCtrlAutoLog, "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL, true);
+        state->refresh_automations_tab();
 
         // Bottom Activity Tabs
         const char* bot_names[] = {"Packets", "HTTP History", "Alerts", "WebSockets", "Statistics"};
@@ -1606,6 +1693,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     for (auto& p : batch) {
                         state->packet_origins.push_back(state->organizer.classify_packet(p));
+                        automation::AutomationContext actx{&state->packets, &state->annotations, nullptr, &state->active_scope, &state->auto_findings};
+                        state->mcp_server.automations().evaluate_packet(p, actx);
                         state->packets.push_back(std::move(p));
                     }
                     state->populate_sites_tree();
@@ -1645,6 +1734,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 state->top_active = TabCtrl_GetCurSel(state->top_tab);
                 state->update_visibility();
                 InvalidateRect(state->top_tab, nullptr, TRUE);
+                if (state->top_active == 5) state->refresh_automations_tab();
             } else if (hdr->idFrom == kCtrlBotTab && hdr->code == TCN_SELCHANGE) {
                 state->bot_active = TabCtrl_GetCurSel(state->bot_tab);
                 state->update_visibility();
@@ -2019,6 +2109,66 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kCtrlDecApply: run_decoder_action(*state); break;
         case kCtrlCmpLines: run_comparer_action(*state, false); break;
         case kCtrlCmpBytes: run_comparer_action(*state, true); break;
+        case kCtrlMcpToggle:
+            if (state->mcp_server.http_running()) {
+                state->mcp_server.stop_http();
+                SetWindowTextA(state->mcp_toggle, "Start MCP Server");
+                state->set_status("MCP HTTP server stopped");
+            } else {
+                const std::string host = get_window_text(state->mcp_host);
+                uint16_t port = 9091;
+                try { port = static_cast<uint16_t>(std::stoul(get_window_text(state->mcp_port))); } catch (const std::exception&) {}
+                std::string err;
+                if (!state->mcp_server.start_http(host, port, err)) {
+                    MessageBoxA(hwnd, err.c_str(), "MCP Server Error", MB_ICONERROR | MB_OK);
+                } else {
+                    SetWindowTextA(state->mcp_toggle, "Stop MCP Server");
+                    state->set_status("MCP HTTP listening on http://" + host + ":" + std::to_string(state->mcp_server.http_port()) + "/mcp");
+                }
+            }
+            state->refresh_automations_tab();
+            break;
+        case kCtrlMcpCopy: {
+            char exe_path[MAX_PATH] = {};
+            GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+            const std::filesystem::path mcp_bin = std::filesystem::path(exe_path).parent_path() / "wireglass_mcp.exe";
+            const std::string snippet = mcp::McpServer::client_config_snippet(mcp_bin.string());
+            if (OpenClipboard(hwnd)) {
+                EmptyClipboard();
+                HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, snippet.size() + 1);
+                if (mem) {
+                    std::memcpy(GlobalLock(mem), snippet.c_str(), snippet.size() + 1);
+                    GlobalUnlock(mem);
+                    SetClipboardData(CF_TEXT, mem);
+                }
+                CloseClipboard();
+            }
+            state->set_status("Copied MCP client JSON config to clipboard");
+            break;
+        }
+        case kCtrlAutoRun: {
+            const int sel = ListView_GetNextItem(state->auto_list, -1, LVNI_SELECTED);
+            const auto rules = state->mcp_server.automations().rules();
+            if (sel >= 0 && static_cast<size_t>(sel) < rules.size()) {
+                const auto hist = state->http_proxy.history();
+                automation::AutomationContext actx{&state->packets, &state->annotations, &hist, &state->active_scope, &state->auto_findings};
+                std::string detail;
+                state->mcp_server.automations().run_rule(rules[static_cast<size_t>(sel)].id, actx, detail);
+                state->refresh_automations_tab();
+                state->refresh_packet_list();
+                state->set_status("Automation: " + detail);
+            }
+            break;
+        }
+        case kCtrlAutoToggle: {
+            const int sel = ListView_GetNextItem(state->auto_list, -1, LVNI_SELECTED);
+            const auto rules = state->mcp_server.automations().rules();
+            if (sel >= 0 && static_cast<size_t>(sel) < rules.size()) {
+                state->mcp_server.automations().set_enabled(rules[static_cast<size_t>(sel)].id, !rules[static_cast<size_t>(sel)].enabled);
+                state->refresh_automations_tab();
+            }
+            break;
+        }
         case kCtrlProxyClear:
             state->http_proxy.clear_history();
             state->proxy_snapshot.clear();
@@ -2083,7 +2233,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             state->apply_theme();
             break;
         case kMenuAbout:
-            MessageBoxA(hwnd, "Wireglass 0.1.0\nNetwork packet analyzer and HTTP(S) proxy\nLicense: AGPL-3.0-only", "About Wireglass", MB_OK | MB_ICONINFORMATION);
+            MessageBoxA(hwnd, "Wireglass 0.1.4\nNetwork packet analyzer, HTTP(S) proxy, MCP & Automations\nLicense: AGPL-3.0-only", "About Wireglass", MB_OK | MB_ICONINFORMATION);
             break;
         default: break;
         }
@@ -2094,6 +2244,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (state) {
             state->live_capture.stop();
             state->http_proxy.stop();
+            state->mcp_server.stop_http();
+            state->mcp_server.automations().stop_scheduler();
             if (state->ui_font) DeleteObject(state->ui_font);
             if (state->bold_font) DeleteObject(state->bold_font);
             if (state->mono_font) DeleteObject(state->mono_font);
