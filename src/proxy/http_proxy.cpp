@@ -889,8 +889,8 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
     }
 
     send_all(client, raw_resp);
-    close_socket(client);
     record_exchange(std::move(exchange));
+    close_socket(client);
 }
 
 void HttpProxy::record_exchange(http::HttpExchange&& exchange) {

@@ -43,6 +43,7 @@ if(SQLite3_FOUND)
 endif()
 
 if(WIN32)
+    target_compile_definitions(wireglass_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(wireglass_core PUBLIC ws2_32 iphlpapi)
 else()
     find_package(Threads REQUIRED)

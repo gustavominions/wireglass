@@ -93,8 +93,10 @@ int main() {
     WG_EXPECT(loaded.annotations[1].marked);
 
     {
-        std::ofstream tamper(proj_path, std::ios::binary | std::ios::app);
-        tamper << "corrupted\n";
+        std::fstream tamper(proj_path, std::ios::binary | std::ios::in | std::ios::out);
+        tamper.seekp(20);
+        const char garbage[64] = "CORRUPTED_BYTES_FOR_INTEGRITY_TEST_0123456789ABCDEF";
+        tamper.write(garbage, sizeof(garbage));
     }
     WG_EXPECT(!storage::load_project(proj_path, loaded).ok);
 

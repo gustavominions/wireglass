@@ -18,6 +18,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -29,11 +30,11 @@ namespace {
 #ifdef _WIN32
 using Sock = SOCKET;
 constexpr Sock kBadSock = INVALID_SOCKET;
-void close_sock(Sock s) { if (s != INVALID_SOCKET) closesocket(s); }
+void close_sock(Sock s) { if (s != INVALID_SOCKET) { shutdown(s, SD_BOTH); closesocket(s); } }
 #else
 using Sock = int;
 constexpr Sock kBadSock = -1;
-void close_sock(Sock s) { if (s >= 0) close(s); }
+void close_sock(Sock s) { if (s >= 0) { shutdown(s, SHUT_RDWR); close(s); } }
 #endif
 
 struct LocalEchoServer {
@@ -65,6 +66,16 @@ struct LocalEchoServer {
 
         thread = std::thread([this]() {
             while (!stop.load()) {
+                fd_set fds;
+                FD_ZERO(&fds);
+                FD_SET(ls, &fds);
+                struct timeval tv{0, 100000};
+#ifdef _WIN32
+                const int nfds = 0;
+#else
+                const int nfds = ls + 1;
+#endif
+                if (select(nfds, &fds, nullptr, nullptr, &tv) <= 0) continue;
                 Sock c = accept(ls, nullptr, nullptr);
                 if (c == kBadSock) break;
                 char buf[4096];
