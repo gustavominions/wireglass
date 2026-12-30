@@ -12,6 +12,7 @@ add_library(wireglass_core STATIC
     flow/stream_reassembly.cpp
     analysis/statistics.cpp
     http/http_message.cpp
+    tls/tls_context.cpp
     proxy/scope.cpp
     proxy/http_proxy.cpp
     tools/tools.cpp
@@ -20,6 +21,21 @@ add_library(wireglass_core STATIC
 
 target_include_directories(wireglass_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(wireglass_core PRIVATE wireglass_warnings)
+
+if(OpenSSL_FOUND)
+    target_compile_definitions(wireglass_core PUBLIC WIREGLASS_HAS_OPENSSL=1)
+    target_link_libraries(wireglass_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+if(ZLIB_FOUND)
+    target_compile_definitions(wireglass_core PUBLIC WIREGLASS_HAS_ZLIB=1)
+    target_link_libraries(wireglass_core PUBLIC ZLIB::ZLIB)
+endif()
+
+if(SQLite3_FOUND)
+    target_compile_definitions(wireglass_core PUBLIC WIREGLASS_HAS_SQLITE3=1)
+    target_link_libraries(wireglass_core PUBLIC SQLite::SQLite3)
+endif()
 
 if(WIN32)
     target_link_libraries(wireglass_core PUBLIC ws2_32 iphlpapi)

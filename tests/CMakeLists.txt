@@ -18,6 +18,11 @@ target_link_libraries(test_http_scope_tools_storage PRIVATE wireglass_core wireg
 target_include_directories(test_http_scope_tools_storage PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME http_scope_tools_storage COMMAND test_http_scope_tools_storage)
 
+add_executable(test_tls_compression unit/test_tls_compression.cpp)
+target_link_libraries(test_tls_compression PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_tls_compression PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME tls_compression COMMAND test_tls_compression)
+
 add_executable(test_proxy_integration integration/test_proxy_integration.cpp)
 target_link_libraries(test_proxy_integration PRIVATE wireglass_core wireglass_warnings)
 target_include_directories(test_proxy_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

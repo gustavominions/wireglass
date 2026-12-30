@@ -5,6 +5,14 @@
 #include <chrono>
 #include <cstring>
 
+#ifdef WIREGLASS_HAS_OPENSSL
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -252,7 +260,9 @@ void relay_tunnel(NativeSocket a, NativeSocket b, std::atomic<bool>& stop_flag) 
 
 struct HttpProxy::InterceptSlot {
     uint64_t id = 0;
+    bool is_response = false;
     http::HttpRequest request;
+    http::HttpResponse response;
     bool decided = false;
     bool dropped = false;
     std::mutex mutex;
@@ -386,6 +396,14 @@ bool HttpProxy::intercept_enabled() const noexcept {
     return intercept_enabled_.load();
 }
 
+void HttpProxy::set_intercept_responses(bool enabled) noexcept {
+    intercept_responses_.store(enabled);
+}
+
+bool HttpProxy::intercept_responses() const noexcept {
+    return intercept_responses_.load();
+}
+
 void HttpProxy::set_scope(Scope scope) {
     std::lock_guard<std::mutex> lock(scope_mutex_);
     scope_ = std::move(scope);
@@ -402,7 +420,7 @@ std::vector<PendingIntercept> HttpProxy::pending_intercepts() const {
     out.reserve(pending_intercepts_.size());
     for (const auto& slot : pending_intercepts_) {
         std::lock_guard<std::mutex> slock(slot->mutex);
-        out.push_back({slot->id, slot->request});
+        out.push_back({slot->id, slot->is_response, slot->request, slot->response});
     }
     return out;
 }
@@ -410,11 +428,28 @@ std::vector<PendingIntercept> HttpProxy::pending_intercepts() const {
 bool HttpProxy::forward_intercept(uint64_t intercept_id, const http::HttpRequest& modified_request) {
     std::lock_guard<std::mutex> lock(intercept_mutex_);
     for (auto it = pending_intercepts_.begin(); it != pending_intercepts_.end(); ++it) {
-        if ((*it)->id == intercept_id) {
+        if ((*it)->id == intercept_id && !(*it)->is_response) {
             auto slot = *it;
             pending_intercepts_.erase(it);
             std::lock_guard<std::mutex> slock(slot->mutex);
             slot->request = modified_request;
+            slot->decided = true;
+            slot->dropped = false;
+            slot->cv.notify_all();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HttpProxy::forward_response_intercept(uint64_t intercept_id, const http::HttpResponse& modified_response) {
+    std::lock_guard<std::mutex> lock(intercept_mutex_);
+    for (auto it = pending_intercepts_.begin(); it != pending_intercepts_.end(); ++it) {
+        if ((*it)->id == intercept_id && (*it)->is_response) {
+            auto slot = *it;
+            pending_intercepts_.erase(it);
+            std::lock_guard<std::mutex> slock(slot->mutex);
+            slot->response = modified_response;
             slot->decided = true;
             slot->dropped = false;
             slot->cv.notify_all();
@@ -531,6 +566,14 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
 
     if (exchange.request.method == "CONNECT") {
         exchange.tls = true;
+        bool bypassed = false;
+        for (const auto& bh : config_.bypass_hosts) {
+            if (http::iequals(bh, exchange.request.host)) {
+                bypassed = true;
+                break;
+            }
+        }
+
         std::string conn_err;
         const NativeSocket upstream = connect_tcp(
             exchange.request.host,
@@ -545,14 +588,156 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
             close_socket(client);
             return;
         }
+
         const std::string ok_resp = "HTTP/1.1 200 Connection Established\r\n\r\n";
-        if (send_all(client, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(ok_resp.data()), ok_resp.size()))) {
-            exchange.has_response = true;
-            exchange.response.status_code = 200;
-            exchange.response.reason = "Connection Established";
-            record_exchange(std::move(exchange));
-            relay_tunnel(client, upstream, stop_requested_);
+        if (!send_all(client, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(ok_resp.data()), ok_resp.size()))) {
+            close_socket(upstream);
+            close_socket(client);
+            return;
         }
+
+#ifdef WIREGLASS_HAS_OPENSSL
+        if (!bypassed && config_.enable_https_mitm && config_.local_ca && config_.local_ca->ready()) {
+            tls::HostCertificate host_cert;
+            std::string cert_err;
+            if (!config_.local_ca->issue_host_cert(exchange.request.host, host_cert, cert_err)) {
+                exchange.error = cert_err;
+                record_exchange(std::move(exchange));
+                close_socket(upstream);
+                close_socket(client);
+                return;
+            }
+
+            SSL_CTX* srv_ctx = SSL_CTX_new(TLS_server_method());
+            BIO* cbio = BIO_new_mem_buf(host_cert.cert_pem.data(), static_cast<int>(host_cert.cert_pem.size()));
+            BIO* kbio = BIO_new_mem_buf(host_cert.key_pem.data(), static_cast<int>(host_cert.key_pem.size()));
+            X509* x509 = PEM_read_bio_X509(cbio, nullptr, nullptr, nullptr);
+            EVP_PKEY* pkey = PEM_read_bio_PrivateKey(kbio, nullptr, nullptr, nullptr);
+            BIO_free(cbio);
+            BIO_free(kbio);
+
+            if (!srv_ctx || !x509 || !pkey ||
+                SSL_CTX_use_certificate(srv_ctx, x509) != 1 ||
+                SSL_CTX_use_PrivateKey(srv_ctx, pkey) != 1) {
+                if (x509) X509_free(x509);
+                if (pkey) EVP_PKEY_free(pkey);
+                if (srv_ctx) SSL_CTX_free(srv_ctx);
+                exchange.error = "failed to configure server TLS context for MITM";
+                record_exchange(std::move(exchange));
+                close_socket(upstream);
+                close_socket(client);
+                return;
+            }
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+
+            SSL* client_ssl = SSL_new(srv_ctx);
+            SSL_set_fd(client_ssl, static_cast<int>(client));
+            if (SSL_accept(client_ssl) != 1) {
+                SSL_free(client_ssl);
+                SSL_CTX_free(srv_ctx);
+                exchange.error = "client TLS handshake failed during HTTPS MITM";
+                record_exchange(std::move(exchange));
+                close_socket(upstream);
+                close_socket(client);
+                return;
+            }
+
+            SSL_CTX* cli_ctx = SSL_CTX_new(TLS_client_method());
+            if (config_.verify_upstream_certs) {
+                SSL_CTX_set_default_verify_paths(cli_ctx);
+                SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_PEER, nullptr);
+            } else {
+                SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_NONE, nullptr);
+            }
+            SSL* up_ssl = SSL_new(cli_ctx);
+            SSL_set_tlsext_host_name(up_ssl, exchange.request.host.c_str());
+            SSL_set_fd(up_ssl, static_cast<int>(upstream));
+            if (SSL_connect(up_ssl) != 1) {
+                SSL_free(up_ssl);
+                SSL_CTX_free(cli_ctx);
+                SSL_shutdown(client_ssl);
+                SSL_free(client_ssl);
+                SSL_CTX_free(srv_ctx);
+                exchange.error = "upstream TLS handshake failed";
+                record_exchange(std::move(exchange));
+                close_socket(upstream);
+                close_socket(client);
+                return;
+            }
+
+            auto ssl_read_http = [&](SSL* s, std::vector<uint8_t>& out, bool eof_body) -> bool {
+                out.clear();
+                uint8_t chunk[4096];
+                size_t hdr_end = std::string::npos;
+                while (hdr_end == std::string::npos) {
+                    const int n = SSL_read(s, chunk, sizeof(chunk));
+                    if (n <= 0) return false;
+                    out.insert(out.end(), chunk, chunk + n);
+                    if (out.size() > 64 * 1024 + config_.max_body_bytes) return false;
+                    const std::string_view sv(reinterpret_cast<const char*>(out.data()), out.size());
+                    const size_t p = sv.find("\r\n\r\n");
+                    if (p != std::string_view::npos) hdr_end = p + 4;
+                }
+                if (eof_body) {
+                    while (out.size() < hdr_end + config_.max_body_bytes) {
+                        const int n = SSL_read(s, chunk, sizeof(chunk));
+                        if (n <= 0) break;
+                        out.insert(out.end(), chunk, chunk + n);
+                    }
+                }
+                return true;
+            };
+
+            std::vector<uint8_t> inner_req_raw;
+            if (ssl_read_http(client_ssl, inner_req_raw, false)) {
+                http::HttpExchange mitm_ex;
+                mitm_ex.id = next_exchange_id_.fetch_add(1);
+                mitm_ex.origin = "proxy-https";
+                mitm_ex.tls = true;
+                std::string perr;
+                if (http::parse_http_request(inner_req_raw, mitm_ex.request, perr)) {
+                    mitm_ex.request.scheme = "https";
+                    if (mitm_ex.request.host.empty()) mitm_ex.request.host = exchange.request.host;
+                    mitm_ex.request.port = exchange.request.port;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto fwd = mitm_ex.request;
+                    fwd.headers.push_back({"Connection", "close"});
+                    const auto wire = http::serialize_http_request(fwd, true);
+                    SSL_write(up_ssl, wire.data(), static_cast<int>(wire.size()));
+                    std::vector<uint8_t> inner_resp_raw;
+                    if (ssl_read_http(up_ssl, inner_resp_raw, true)) {
+                        const auto t1 = std::chrono::steady_clock::now();
+                        std::string rerr;
+                        if (http::parse_http_response(inner_resp_raw, mitm_ex.response, rerr)) {
+                            mitm_ex.response.duration_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()) / 1000.0;
+                            mitm_ex.has_response = true;
+                        }
+                        SSL_write(client_ssl, inner_resp_raw.data(), static_cast<int>(inner_resp_raw.size()));
+                    }
+                    record_exchange(std::move(mitm_ex));
+                }
+            }
+
+            SSL_shutdown(up_ssl);
+            SSL_free(up_ssl);
+            SSL_CTX_free(cli_ctx);
+            SSL_shutdown(client_ssl);
+            SSL_free(client_ssl);
+            SSL_CTX_free(srv_ctx);
+            close_socket(upstream);
+            close_socket(client);
+            return;
+        }
+#else
+        (void)bypassed;
+#endif
+
+        exchange.has_response = true;
+        exchange.response.status_code = 200;
+        exchange.response.reason = "Connection Established";
+        record_exchange(std::move(exchange));
+        relay_tunnel(client, upstream, stop_requested_);
         close_socket(upstream);
         close_socket(client);
         return;
@@ -610,9 +795,10 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
 
     const auto t0 = std::chrono::steady_clock::now();
     std::string conn_err;
+    const bool use_upstream_proxy = !config_.upstream_proxy_host.empty() && config_.upstream_proxy_port > 0;
     const NativeSocket upstream = connect_tcp(
-        exchange.request.host,
-        exchange.request.port,
+        use_upstream_proxy ? config_.upstream_proxy_host : exchange.request.host,
+        use_upstream_proxy ? config_.upstream_proxy_port : exchange.request.port,
         config_.io_timeout_ms,
         conn_err);
     if (upstream == kInvalidSocket) {
@@ -625,6 +811,9 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
     }
 
     http::HttpRequest fwd = exchange.request;
+    if (use_upstream_proxy && !config_.upstream_proxy_auth.empty()) {
+        fwd.headers.push_back({"Proxy-Authorization", config_.upstream_proxy_auth});
+    }
     bool has_conn_close = false;
     for (auto& h : fwd.headers) {
         if (http::iequals(h.name, "Connection")) {
@@ -636,7 +825,7 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
         fwd.headers.push_back({"Connection", "close"});
     }
 
-    const auto wire_req = http::serialize_http_request(fwd, true);
+    const auto wire_req = http::serialize_http_request(fwd, !use_upstream_proxy);
     if (!send_all(upstream, wire_req)) {
         exchange.error = "failed to send request to upstream";
         close_socket(upstream);
@@ -663,6 +852,38 @@ void HttpProxy::handle_client(intptr_t client_sock_raw) {
     if (http::parse_http_response(raw_resp, exchange.response, resp_err)) {
         exchange.response.duration_ms = elapsed_ms;
         exchange.has_response = true;
+
+        if (intercept_responses_.load()) {
+            auto rslot = std::make_shared<InterceptSlot>();
+            rslot->id = next_intercept_id_.fetch_add(1);
+            rslot->is_response = true;
+            rslot->request = exchange.request;
+            rslot->response = exchange.response;
+            {
+                std::lock_guard<std::mutex> lock(intercept_mutex_);
+                pending_intercepts_.push_back(rslot);
+            }
+            std::unique_lock<std::mutex> slock(rslot->mutex);
+            const bool done = rslot->cv.wait_for(
+                slock,
+                std::chrono::milliseconds(config_.intercept_timeout_ms),
+                [&]() { return rslot->decided || stop_requested_.load(); });
+            if (done && !rslot->dropped) {
+                exchange.response = rslot->response;
+                exchange.intercepted = true;
+                raw_resp = http::serialize_http_response(exchange.response);
+            } else if (!done) {
+                std::lock_guard<std::mutex> lock(intercept_mutex_);
+                pending_intercepts_.erase(
+                    std::remove(pending_intercepts_.begin(), pending_intercepts_.end(), rslot),
+                    pending_intercepts_.end());
+            } else {
+                exchange.error = "response dropped by operator";
+                close_socket(client);
+                record_exchange(std::move(exchange));
+                return;
+            }
+        }
     } else {
         exchange.error = resp_err;
     }

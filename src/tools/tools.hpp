@@ -27,6 +27,11 @@ std::string html_decode(std::string_view input);
 std::string json_pretty(std::string_view input);
 std::string json_minify(std::string_view input);
 
+bool gzip_compress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error);
+bool gzip_decompress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error);
+bool deflate_compress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error);
+bool deflate_decompress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error);
+
 struct JwtInspection {
     bool valid_structure = false;
     std::string header_json;
@@ -64,6 +69,7 @@ struct DiffSummary {
 
 DiffSummary diff_lines(std::string_view left, std::string_view right);
 DiffSummary diff_bytes(std::span<const uint8_t> left, std::span<const uint8_t> right);
+DiffSummary diff_http_responses(const http::HttpResponse& left, const http::HttpResponse& right);
 
 struct RepeaterResult {
     bool ok = false;
@@ -71,7 +77,11 @@ struct RepeaterResult {
     std::string error;
 };
 
-RepeaterResult send_http_request(const http::HttpRequest& request, uint32_t timeout_ms = 10000);
+RepeaterResult send_http_request(
+    const http::HttpRequest& request,
+    uint32_t timeout_ms = 10000,
+    bool verify_tls = true,
+    int max_redirects = 0);
 
 enum class Severity {
     info,

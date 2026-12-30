@@ -7,6 +7,14 @@
 #include <cstdio>
 #include <sstream>
 
+#ifdef WIREGLASS_HAS_ZLIB
+#include <zlib.h>
+#endif
+
+#ifdef WIREGLASS_HAS_OPENSSL
+#include <openssl/ssl.h>
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -307,6 +315,122 @@ std::string json_minify(std::string_view input) {
     return out;
 }
 
+namespace {
+
+#ifdef WIREGLASS_HAS_ZLIB
+bool zlib_compress_impl(std::span<const uint8_t> input, std::vector<uint8_t>& out, int window_bits, std::string& out_error) {
+    out.clear();
+    out_error.clear();
+    z_stream zs{};
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        out_error = "zlib deflateInit2 failed";
+        return false;
+    }
+    zs.next_in = const_cast<Bytef*>(input.data());
+    zs.avail_in = static_cast<uInt>(input.size());
+    uint8_t chunk[4096];
+    int rc = Z_OK;
+    do {
+        zs.next_out = chunk;
+        zs.avail_out = sizeof(chunk);
+        rc = deflate(&zs, Z_FINISH);
+        if (rc == Z_STREAM_ERROR) {
+            deflateEnd(&zs);
+            out_error = "zlib deflate failed";
+            return false;
+        }
+        const size_t have = sizeof(chunk) - zs.avail_out;
+        out.insert(out.end(), chunk, chunk + have);
+    } while (zs.avail_out == 0);
+    deflateEnd(&zs);
+    return rc == Z_STREAM_END;
+}
+
+bool zlib_decompress_impl(std::span<const uint8_t> input, std::vector<uint8_t>& out, int window_bits, std::string& out_error) {
+    out.clear();
+    out_error.clear();
+    z_stream zs{};
+    if (inflateInit2(&zs, window_bits) != Z_OK) {
+        out_error = "zlib inflateInit2 failed";
+        return false;
+    }
+    zs.next_in = const_cast<Bytef*>(input.data());
+    zs.avail_in = static_cast<uInt>(input.size());
+    uint8_t chunk[4096];
+    constexpr size_t kMaxDecompressed = 16u * 1024u * 1024u;
+    int rc = Z_OK;
+    do {
+        zs.next_out = chunk;
+        zs.avail_out = sizeof(chunk);
+        rc = inflate(&zs, Z_NO_FLUSH);
+        if (rc != Z_OK && rc != Z_STREAM_END) {
+            inflateEnd(&zs);
+            out_error = "invalid compressed stream";
+            return false;
+        }
+        const size_t have = sizeof(chunk) - zs.avail_out;
+        if (out.size() + have > kMaxDecompressed) {
+            inflateEnd(&zs);
+            out_error = "decompressed output exceeds safety limit";
+            return false;
+        }
+        out.insert(out.end(), chunk, chunk + have);
+    } while (rc != Z_STREAM_END && zs.avail_out == 0);
+    inflateEnd(&zs);
+    if (rc != Z_STREAM_END) {
+        out_error = "truncated compressed stream";
+        return false;
+    }
+    return true;
+}
+#endif
+
+}
+
+bool gzip_compress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error) {
+#ifdef WIREGLASS_HAS_ZLIB
+    return zlib_compress_impl(input, out, 15 + 16, out_error);
+#else
+    (void)input;
+    (void)out;
+    out_error = "wireglass was built without zlib support";
+    return false;
+#endif
+}
+
+bool gzip_decompress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error) {
+#ifdef WIREGLASS_HAS_ZLIB
+    return zlib_decompress_impl(input, out, 15 + 16, out_error);
+#else
+    (void)input;
+    (void)out;
+    out_error = "wireglass was built without zlib support";
+    return false;
+#endif
+}
+
+bool deflate_compress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error) {
+#ifdef WIREGLASS_HAS_ZLIB
+    return zlib_compress_impl(input, out, 15, out_error);
+#else
+    (void)input;
+    (void)out;
+    out_error = "wireglass was built without zlib support";
+    return false;
+#endif
+}
+
+bool deflate_decompress(std::span<const uint8_t> input, std::vector<uint8_t>& out, std::string& out_error) {
+#ifdef WIREGLASS_HAS_ZLIB
+    return zlib_decompress_impl(input, out, 15, out_error);
+#else
+    (void)input;
+    (void)out;
+    out_error = "wireglass was built without zlib support";
+    return false;
+#endif
+}
+
 JwtInspection inspect_jwt(std::string_view token) {
     JwtInspection info;
     const size_t dot1 = token.find('.');
@@ -347,25 +471,67 @@ DiffSummary diff_lines(std::string_view left, std::string_view right) {
 
     const auto a = split_lines(left);
     const auto b = split_lines(right);
-    const size_t max_len = std::max(a.size(), b.size());
+    const size_t n = a.size();
+    const size_t m = b.size();
 
+    if (n <= 2000 && m <= 2000) {
+        std::vector<uint32_t> dp((n + 1) * (m + 1), 0);
+        auto at = [&](size_t i, size_t j) -> uint32_t& { return dp[i * (m + 1) + j]; };
+        for (size_t i = n; i-- > 0;) {
+            for (size_t j = m; j-- > 0;) {
+                if (a[i] == b[j]) {
+                    at(i, j) = at(i + 1, j + 1) + 1;
+                } else {
+                    at(i, j) = std::max(at(i + 1, j), at(i, j + 1));
+                }
+            }
+        }
+        size_t i = 0;
+        size_t j = 0;
+        while (i < n || j < m) {
+            if (i < n && j < m && a[i] == b[j]) {
+                summary.entries.push_back({DiffKind::equal, i, j, a[i], b[j]});
+                ++i;
+                ++j;
+            } else if (i < n && (j == m || at(i + 1, j) >= at(i, j + 1))) {
+                ++summary.removals;
+                summary.entries.push_back({DiffKind::removed, i, j, a[i], {}});
+                ++i;
+            } else {
+                ++summary.additions;
+                summary.entries.push_back({DiffKind::added, i, j, {}, b[j]});
+                ++j;
+            }
+        }
+        return summary;
+    }
+
+    const size_t max_len = std::max(n, m);
     for (size_t i = 0; i < max_len; ++i) {
-        if (i < a.size() && i < b.size()) {
+        if (i < n && i < m) {
             if (a[i] == b[i]) {
                 summary.entries.push_back({DiffKind::equal, i, i, a[i], b[i]});
             } else {
                 ++summary.changes;
                 summary.entries.push_back({DiffKind::changed, i, i, a[i], b[i]});
             }
-        } else if (i < a.size()) {
+        } else if (i < n) {
             ++summary.removals;
-            summary.entries.push_back({DiffKind::removed, i, b.size(), a[i], {}});
+            summary.entries.push_back({DiffKind::removed, i, m, a[i], {}});
         } else {
             ++summary.additions;
-            summary.entries.push_back({DiffKind::added, a.size(), i, {}, b[i]});
+            summary.entries.push_back({DiffKind::added, n, i, {}, b[i]});
         }
     }
     return summary;
+}
+
+DiffSummary diff_http_responses(const http::HttpResponse& left, const http::HttpResponse& right) {
+    const auto lwire = http::serialize_http_response(left);
+    const auto rwire = http::serialize_http_response(right);
+    return diff_lines(
+        std::string_view(reinterpret_cast<const char*>(lwire.data()), lwire.size()),
+        std::string_view(reinterpret_cast<const char*>(rwire.data()), rwire.size()));
 }
 
 DiffSummary diff_bytes(std::span<const uint8_t> left, std::span<const uint8_t> right) {
@@ -396,117 +562,197 @@ DiffSummary diff_bytes(std::span<const uint8_t> left, std::span<const uint8_t> r
     return summary;
 }
 
-RepeaterResult send_http_request(const http::HttpRequest& request, uint32_t timeout_ms) {
+RepeaterResult send_http_request(
+    const http::HttpRequest& request,
+    uint32_t timeout_ms,
+    bool verify_tls,
+    int max_redirects) {
     RepeaterResult res;
     if (request.host.empty()) {
         res.error = "request host is empty";
         return res;
     }
 
+    http::HttpRequest current = request;
+    for (int hop = 0; hop <= std::max(0, max_redirects); ++hop) {
+        res = {};
+        const bool use_tls = http::iequals(current.scheme, "https");
+
 #ifdef _WIN32
-    static const bool wsa_ready = []() {
-        WSADATA wsa{};
-        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-    }();
-    (void)wsa_ready;
+        static const bool wsa_ready = []() {
+            WSADATA wsa{};
+            return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+        }();
+        (void)wsa_ready;
 #endif
 
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    const std::string port_str = std::to_string(request.port == 0 ? 80 : request.port);
-    struct addrinfo* info = nullptr;
-    if (getaddrinfo(request.host.c_str(), port_str.c_str(), &hints, &info) != 0 || !info) {
-        res.error = "dns resolution failed for " + request.host;
-        return res;
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-#ifdef _WIN32
-    SOCKET sock = INVALID_SOCKET;
-#else
-    int sock = -1;
-#endif
-
-    for (auto* p = info; p != nullptr; p = p->ai_next) {
-        sock = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-#ifdef _WIN32
-        if (sock == INVALID_SOCKET) continue;
-        const DWORD tv = timeout_ms;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-#else
-        if (sock < 0) continue;
-        struct timeval tv{static_cast<long>(timeout_ms / 1000), static_cast<long>((timeout_ms % 1000) * 1000)};
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
-        if (connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
-            break;
+        struct addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        const uint16_t default_port = use_tls ? 443 : 80;
+        const std::string port_str = std::to_string(current.port == 0 ? default_port : current.port);
+        struct addrinfo* info = nullptr;
+        if (getaddrinfo(current.host.c_str(), port_str.c_str(), &hints, &info) != 0 || !info) {
+            res.error = "dns resolution failed for " + current.host;
+            return res;
         }
+
+        const auto t0 = std::chrono::steady_clock::now();
 #ifdef _WIN32
-        closesocket(sock);
-        sock = INVALID_SOCKET;
+        SOCKET sock = INVALID_SOCKET;
 #else
-        close(sock);
-        sock = -1;
+        int sock = -1;
 #endif
-    }
-    freeaddrinfo(info);
+        for (auto* p = info; p != nullptr; p = p->ai_next) {
+            sock = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+#ifdef _WIN32
+            if (sock == INVALID_SOCKET) continue;
+            const DWORD tv = timeout_ms;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+            if (sock < 0) continue;
+            struct timeval tv{static_cast<long>(timeout_ms / 1000), static_cast<long>((timeout_ms % 1000) * 1000)};
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+            if (connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+                break;
+            }
+#ifdef _WIN32
+            closesocket(sock);
+            sock = INVALID_SOCKET;
+#else
+            close(sock);
+            sock = -1;
+#endif
+        }
+        freeaddrinfo(info);
 
 #ifdef _WIN32
-    if (sock == INVALID_SOCKET) {
+        if (sock == INVALID_SOCKET) {
 #else
-    if (sock < 0) {
+        if (sock < 0) {
 #endif
-        res.error = "connection failed to " + request.host + ":" + port_str;
-        return res;
-    }
+            res.error = "connection failed to " + current.host + ":" + port_str;
+            return res;
+        }
 
-    http::HttpRequest copy = request;
-    if (!copy.first_header("Connection")) {
-        copy.headers.push_back({"Connection", "close"});
-    }
-    const auto wire = http::serialize_http_request(copy, true);
-    size_t sent = 0;
-    while (sent < wire.size()) {
-        const auto n = send(sock, reinterpret_cast<const char*>(wire.data() + sent), static_cast<int>(wire.size() - sent), 0);
-        if (n <= 0) {
-            res.error = "failed while sending request";
+        http::HttpRequest copy = current;
+        if (!copy.first_header("Connection")) {
+            copy.headers.push_back({"Connection", "close"});
+        }
+        const auto wire = http::serialize_http_request(copy, true);
+        std::vector<uint8_t> raw_resp;
+        uint8_t buf[4096];
+        constexpr size_t kMaxResp = 4u * 1024u * 1024u;
+
+        if (use_tls) {
+#ifndef WIREGLASS_HAS_OPENSSL
+            (void)verify_tls;
 #ifdef _WIN32
             closesocket(sock);
 #else
             close(sock);
 #endif
+            res.error = "https repeater requires OpenSSL build";
             return res;
-        }
-        sent += static_cast<size_t>(n);
-    }
-
-    std::vector<uint8_t> raw_resp;
-    uint8_t buf[4096];
-    constexpr size_t kMaxResp = 4u * 1024u * 1024u;
-    while (raw_resp.size() < kMaxResp) {
-        const auto n = recv(sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
-        if (n <= 0) {
-            break;
-        }
-        raw_resp.insert(raw_resp.end(), buf, buf + n);
-    }
-#ifdef _WIN32
-    closesocket(sock);
 #else
-    close(sock);
+            SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+            if (!ctx) {
+#ifdef _WIN32
+                closesocket(sock);
+#else
+                close(sock);
+#endif
+                res.error = "failed to create OpenSSL client context";
+                return res;
+            }
+            if (verify_tls) {
+                SSL_CTX_set_default_verify_paths(ctx);
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+            } else {
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+            }
+            SSL* ssl = SSL_new(ctx);
+            SSL_set_tlsext_host_name(ssl, current.host.c_str());
+            SSL_set_fd(ssl, static_cast<int>(sock));
+            if (SSL_connect(ssl) != 1) {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+#ifdef _WIN32
+                closesocket(sock);
+#else
+                close(sock);
+#endif
+                res.error = "tls handshake failed with " + current.host;
+                return res;
+            }
+            size_t sent = 0;
+            while (sent < wire.size()) {
+                const int n = SSL_write(ssl, wire.data() + sent, static_cast<int>(wire.size() - sent));
+                if (n <= 0) break;
+                sent += static_cast<size_t>(n);
+            }
+            while (raw_resp.size() < kMaxResp) {
+                const int n = SSL_read(ssl, buf, sizeof(buf));
+                if (n <= 0) break;
+                raw_resp.insert(raw_resp.end(), buf, buf + n);
+            }
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+#endif
+        } else {
+            size_t sent = 0;
+            while (sent < wire.size()) {
+                const auto n = send(sock, reinterpret_cast<const char*>(wire.data() + sent), static_cast<int>(wire.size() - sent), 0);
+                if (n <= 0) {
+                    res.error = "failed while sending request";
+#ifdef _WIN32
+                    closesocket(sock);
+#else
+                    close(sock);
+#endif
+                    return res;
+                }
+                sent += static_cast<size_t>(n);
+            }
+            while (raw_resp.size() < kMaxResp) {
+                const auto n = recv(sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+                if (n <= 0) break;
+                raw_resp.insert(raw_resp.end(), buf, buf + n);
+            }
+        }
+
+#ifdef _WIN32
+        closesocket(sock);
+#else
+        close(sock);
 #endif
 
-    const auto t1 = std::chrono::steady_clock::now();
-    std::string parse_err;
-    if (!http::parse_http_response(raw_resp, res.response, parse_err)) {
-        res.error = parse_err;
-        return res;
+        const auto t1 = std::chrono::steady_clock::now();
+        std::string parse_err;
+        if (!http::parse_http_response(raw_resp, res.response, parse_err)) {
+            res.error = parse_err;
+            return res;
+        }
+        res.response.duration_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()) / 1000.0;
+        res.ok = true;
+
+        if (hop < max_redirects &&
+            (res.response.status_code == 301 || res.response.status_code == 302 ||
+             res.response.status_code == 303 || res.response.status_code == 307 || res.response.status_code == 308)) {
+            if (const auto loc = res.response.first_header("Location")) {
+                if (loc->starts_with("/")) {
+                    current.path = *loc;
+                    current.query.clear();
+                    continue;
+                }
+            }
+        }
+        break;
     }
-    res.response.duration_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()) / 1000.0;
-    res.ok = true;
     return res;
 }
 

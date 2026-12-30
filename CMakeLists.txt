@@ -9,12 +9,21 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(WIREGLASS_BUILD_UI "Build native desktop UI" ON)
 option(WIREGLASS_BUILD_TESTS "Build automated test suite" ON)
+option(WIREGLASS_ENABLE_SANITIZERS "Enable ASan and UBSan on supported compilers" OFF)
+
+find_package(OpenSSL QUIET)
+find_package(ZLIB QUIET)
+find_package(SQLite3 QUIET)
 
 add_library(wireglass_warnings INTERFACE)
 if(MSVC)
     target_compile_options(wireglass_warnings INTERFACE /W4 /permissive- /utf-8)
 else()
     target_compile_options(wireglass_warnings INTERFACE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    if(WIREGLASS_ENABLE_SANITIZERS)
+        target_compile_options(wireglass_warnings INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(wireglass_warnings INTERFACE -fsanitize=address,undefined)
+    endif()
 endif()
 
 add_subdirectory(src)

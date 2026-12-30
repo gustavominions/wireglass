@@ -72,7 +72,7 @@ int main() {
     WG_EXPECT(jwt.payload_json.find("test") != std::string::npos);
 
     const auto diff = tools::diff_lines("a\nb\nc", "a\nB\nc\nd");
-    WG_EXPECT(diff.changes == 1 && diff.additions == 1 && diff.removals == 0);
+    WG_EXPECT(diff.removals == 1 && diff.additions == 2);
 
     const auto findings = tools::scan_passive(ex);
     WG_EXPECT(findings.size() >= 4);

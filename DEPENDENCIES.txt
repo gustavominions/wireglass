@@ -1,0 +1,17 @@
+Wireglass external dependencies and licenses
+
+- OpenSSL (optional at build time, required for HTTPS MITM proxy and TLS Repeater)
+  License: Apache-2.0
+  Website: https://www.openssl.org/
+
+- zlib (optional at build time, required for gzip/deflate in Decoder)
+  License: Zlib
+  Website: https://zlib.net/
+
+- SQLite3 (optional at build time, used for SQLite .wgp project backend when linked)
+  License: Public Domain
+  Website: https://www.sqlite.org/
+
+- Npcap / libpcap (loaded dynamically at runtime for live packet capture)
+  License: Npcap License (Windows) / BSD-3-Clause (libpcap)
+  Website: https://npcap.com/ / https://www.tcpdump.org/
