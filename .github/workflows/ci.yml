@@ -13,12 +13,14 @@ jobs:
       - name: reject markdown and readme files
         run: cmake -DREPO_ROOT=. -P cmake/check_no_markdown.cmake
 
-  build-linux:
+  build-linux-sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev zlib1g-dev libsqlite3-dev libpcap-dev
       - name: configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIREGLASS_BUILD_UI=OFF -DWIREGLASS_BUILD_TESTS=ON
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWIREGLASS_BUILD_UI=OFF -DWIREGLASS_BUILD_TESTS=ON -DWIREGLASS_ENABLE_SANITIZERS=ON
       - name: build
         run: cmake --build build
       - name: test

@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(WIREGLASS_BUILD_UI "Build native desktop UI" ON)
 option(WIREGLASS_BUILD_TESTS "Build automated test suite" ON)
+option(WIREGLASS_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 option(WIREGLASS_ENABLE_SANITIZERS "Enable ASan and UBSan on supported compilers" OFF)
 
 find_package(OpenSSL QUIET)
@@ -31,4 +32,8 @@ add_subdirectory(src)
 if(WIREGLASS_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(WIREGLASS_BUILD_FUZZERS)
+    add_subdirectory(fuzz)
 endif()
