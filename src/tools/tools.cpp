@@ -861,6 +861,40 @@ std::vector<ScannerFinding> scan_passive(const http::HttpExchange& exchange) {
         }
     }
 
+    if (const auto acao = exchange.response.first_header("Access-Control-Allow-Origin")) {
+        const auto acac = exchange.response.first_header("Access-Control-Allow-Credentials");
+        if (*acao == "*" && acac && http::iequals(*acac, "true")) {
+            findings.push_back({
+                "WG-PASSIVE-CORS-WILDCARD",
+                "Wildcard Access-Control-Allow-Origin with credentials",
+                Severity::medium,
+                "firm",
+                host,
+                path,
+                "Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true",
+                "browsers reject this combination, indicating misconfigured CORS policy"});
+        }
+    }
+
+    if (!exchange.response.body.empty()) {
+        const std::string_view body_sv(
+            reinterpret_cast<const char*>(exchange.response.body.data()),
+            std::min<size_t>(exchange.response.body.size(), 65536));
+        if (body_sv.find("Traceback (most recent call last):") != std::string_view::npos ||
+            body_sv.find("at java.lang.") != std::string_view::npos ||
+            body_sv.find("Fatal error:") != std::string_view::npos) {
+            findings.push_back({
+                "WG-PASSIVE-STACKTRACE",
+                "Potential stack trace or debug error in response body",
+                Severity::low,
+                "tentative",
+                host,
+                path,
+                "response body contains stack trace markers",
+                "passive pattern match; verify whether this is intentional documentation or error leakage"});
+        }
+    }
+
     return findings;
 }
 

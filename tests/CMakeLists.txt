@@ -28,6 +28,11 @@ target_link_libraries(test_proxy_integration PRIVATE wireglass_core wireglass_wa
 target_include_directories(test_proxy_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME proxy_integration COMMAND test_proxy_integration)
 
+add_executable(test_intruder_scanner_ws integration/test_intruder_scanner_ws.cpp)
+target_link_libraries(test_intruder_scanner_ws PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_intruder_scanner_ws PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME intruder_scanner_ws COMMAND test_intruder_scanner_ws)
+
 add_test(
     NAME repo_no_markdown
     COMMAND ${CMAKE_COMMAND} -DREPO_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_SOURCE_DIR}/cmake/check_no_markdown.cmake

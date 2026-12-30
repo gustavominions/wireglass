@@ -12,10 +12,13 @@ add_library(wireglass_core STATIC
     flow/stream_reassembly.cpp
     analysis/statistics.cpp
     http/http_message.cpp
+    http/websocket.cpp
     tls/tls_context.cpp
     proxy/scope.cpp
     proxy/http_proxy.cpp
     tools/tools.cpp
+    tools/intruder.cpp
+    tools/active_scanner.cpp
     storage/project_file.cpp
 )
 
