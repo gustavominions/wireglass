@@ -1,0 +1,29 @@
+add_executable(test_dissectors unit/test_dissectors.cpp)
+target_link_libraries(test_dissectors PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_dissectors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME dissectors COMMAND test_dissectors)
+
+add_executable(test_pcap_pcapng unit/test_pcap_pcapng.cpp)
+target_link_libraries(test_pcap_pcapng PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_pcap_pcapng PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME pcap_pcapng COMMAND test_pcap_pcapng)
+
+add_executable(test_filter_flow_analysis unit/test_filter_flow_analysis.cpp)
+target_link_libraries(test_filter_flow_analysis PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_filter_flow_analysis PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME filter_flow_analysis COMMAND test_filter_flow_analysis)
+
+add_executable(test_http_scope_tools_storage unit/test_http_scope_tools_storage.cpp)
+target_link_libraries(test_http_scope_tools_storage PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_http_scope_tools_storage PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME http_scope_tools_storage COMMAND test_http_scope_tools_storage)
+
+add_executable(test_proxy_integration integration/test_proxy_integration.cpp)
+target_link_libraries(test_proxy_integration PRIVATE wireglass_core wireglass_warnings)
+target_include_directories(test_proxy_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME proxy_integration COMMAND test_proxy_integration)
+
+add_test(
+    NAME repo_no_markdown
+    COMMAND ${CMAKE_COMMAND} -DREPO_ROOT=${CMAKE_SOURCE_DIR} -P ${CMAKE_SOURCE_DIR}/cmake/check_no_markdown.cmake
+)

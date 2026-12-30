@@ -1,0 +1,36 @@
+add_library(wireglass_core STATIC
+    packet/packet.cpp
+    packet/dissector.cpp
+    packet/dissectors/ethernet.cpp
+    packet/dissectors/ip.cpp
+    packet/dissectors/transport.cpp
+    packet/dissectors/application.cpp
+    capture/pcap_file.cpp
+    capture/live_capture.cpp
+    filter/display_filter.cpp
+    flow/stream_reassembly.cpp
+    analysis/statistics.cpp
+    http/http_message.cpp
+    proxy/scope.cpp
+    proxy/http_proxy.cpp
+    tools/tools.cpp
+    storage/project_file.cpp
+)
+
+target_include_directories(wireglass_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(wireglass_core PRIVATE wireglass_warnings)
+
+if(WIN32)
+    target_link_libraries(wireglass_core PUBLIC ws2_32 iphlpapi)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(wireglass_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
+if(WIREGLASS_BUILD_UI AND WIN32)
+    add_executable(wireglass WIN32
+        app/main.cpp
+        ui/main_window_win32.cpp
+    )
+    target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings comctl32 comdlg32 gdi32 user32)
+endif()
