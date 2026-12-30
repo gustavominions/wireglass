@@ -53,9 +53,14 @@ else()
 endif()
 
 if(WIREGLASS_BUILD_UI AND WIN32)
+    if(MSVC)
+        set(WIREGLASS_WIN_MANIFEST app/wireglass.manifest)
+    else()
+        set(WIREGLASS_WIN_MANIFEST app/wireglass.rc)
+    endif()
     add_executable(wireglass WIN32
         app/main.cpp
-        app/wireglass.rc
+        ${WIREGLASS_WIN_MANIFEST}
         ui/main_window_win32.cpp
     )
     target_link_libraries(wireglass PRIVATE wireglass_core wireglass_warnings comctl32 comdlg32 gdi32 user32 dwmapi uxtheme)
